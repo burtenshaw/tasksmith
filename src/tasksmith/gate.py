@@ -507,7 +507,7 @@ def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_j
             statuses = r.get("statuses") or {}
             if statuses:
                 tot = len(statuses)
-                fails = sum(1 for v in statuses.values() if v != "PASSED")
+                fails = sum(1 for v in statuses.values() if str(v).lower() != "passed")
                 return tot, fails, True
         except Exception:
             pass
@@ -795,8 +795,8 @@ class HFSandboxBackend:
         if not image:
             raise ValueError(f"No pinned image in {bundle_dir}")
         toml_data = tomllib.loads((bundle_dir / "task.toml").read_text(encoding="utf-8"))
-        net_mode = str((toml_data.get("verifier") or {}).get("network_mode") or "none")
-        network_policy: Any = {"allow": ["127.0.0.1"]} if net_mode == "loopback" else "none"
+        # Allow 127.0.0.1 localhost loopback (for aiohttp/ASGI local test servers) while blocking all external internet egress
+        network_policy: Any = {"allow": ["127.0.0.1"]}
 
         artifacts_cfg = toml_data.get("artifacts") or [{"source": "/workspace"}]
         artifact_sources = [str(a.get("source") or "/workspace") for a in artifacts_cfg if isinstance(a, dict)]

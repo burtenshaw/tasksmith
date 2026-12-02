@@ -675,7 +675,7 @@ def _evolve_track1_with_head(
                     if probe_oracle.passed or (rj and rj.get("returncode") == 0 and rj.get("statuses")):
                         if not probe_oracle.passed and rj:
                             con_data["expected_passes"] = sorted(
-                                k for k, v in (rj.get("statuses") or {}).items() if v == "PASSED"
+                                k for k, v in (rj.get("statuses") or {}).items() if str(v).lower() == "passed"
                             )
                             contract_path.write_text(json.dumps(con_data, indent=2) + "\n", encoding="utf-8")
                         tmp_partial.write_text(partial_script_body, encoding="utf-8")
@@ -811,17 +811,15 @@ def _evolve_track1_with_head(
     )
     _apply_author_files(author_files)
 
-    # Always install the sandbox-verified partial-restore probe as `probes/known_wrong.sh` when available!
-    if verified_partial_probe_script is not None:
-        kw_path = child_dir / "probes" / "known_wrong.sh"
-        kw_path.parent.mkdir(parents=True, exist_ok=True)
-        kw_path.write_text(verified_partial_probe_script, encoding="utf-8")
-        kw_path.chmod(0o755)
-
     last_receipt: GateReceipt | None = None
     for repair_round in range(0, max_repairs + 1):
-        # Always re-verify human solution immutability & normalize mtimes before gating
+        # Always re-verify human solution immutability, sandbox-verified partial probe, & normalize mtimes before gating
         _write_untouched_human_solution(child_dir, head_ws, touched_rels)
+        if verified_partial_probe_script is not None:
+            kw_path = child_dir / "probes" / "known_wrong.sh"
+            kw_path.parent.mkdir(parents=True, exist_ok=True)
+            kw_path.write_text(verified_partial_probe_script, encoding="utf-8")
+            kw_path.chmod(0o755)
         scrub_git_and_normalize_mtimes(child_dir)
 
         last_receipt = run_five_control_gate(
