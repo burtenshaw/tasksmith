@@ -86,25 +86,28 @@ def load_secret(
     env_file: Path | str | None = None,
     fallback_keys: tuple[str, ...] = (),
 ) -> str:
-    """Read a secret from environment variables or an explicit `.env` file without logging its value."""
-    for candidate in (key_name, *fallback_keys):
-        val = os.environ.get(candidate, "").strip()
-        if val:
-            return val
+    """Read a secret from environment variables or an explicit `.env` file without logging its value.
+
+    Checks `key_name` in `os.environ` and `env_file` FIRST before falling back to `fallback_keys`.
+    """
+    kv: dict[str, str] = {}
     if env_file is not None:
         ef = Path(env_file)
         if not ef.is_file():
             raise FileNotFoundError(f"Env file not found: {ef}")
-        kv: dict[str, str] = {}
         for raw_line in ef.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
             kv[k.strip()] = v.strip().strip('"').strip("'")
-        for candidate in (key_name, *fallback_keys):
-            if kv.get(candidate):
-                return kv[candidate]
+
+    for candidate in (key_name, *fallback_keys):
+        val = os.environ.get(candidate, "").strip()
+        if val:
+            return val
+        if kv.get(candidate):
+            return kv[candidate]
     raise RuntimeError(f"Required secret {key_name} is not set in environment or env_file")
 
 
