@@ -763,7 +763,7 @@ class HFSandboxBackend:
 
         cli_ep = ((toml_data.get("environment") or {}).get("cli_entrypoint") or "").strip()
         cmds = [
-            "rm -rf /workspace/.git",
+            "rm -rf /workspace/.git /tests /solution",
             f"find /workspace -exec touch -d '{NORMALIZED_MTIME_ISO}' {{}} +",
             "find /workspace -maxdepth 2 -name '*.sh' -exec chmod +x {} +",
         ]
