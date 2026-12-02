@@ -426,6 +426,49 @@ def _blind_verifier_evidence(tests_dir: Path) -> list[str]:
     return blobs
 
 
+_MAX_WORKSPACE_CONTEXT_CHARS = 56_000
+_WORKSPACE_TEXT_SUFFIXES = {".py", ".json", ".yaml", ".yml", ".toml", ".sh", ".sql", ".csv", ".txt", ".log", ".md", ".rst", ".ini", ".cfg", ".tsv"}
+
+
+def _blind_workspace_evidence(workspace: Path) -> tuple[list[str], list[str]]:
+    manifest: list[str] = []
+    context: list[str] = []
+    previews: list[str] = []
+    remaining = _MAX_WORKSPACE_CONTEXT_CHARS
+    files = sorted(
+        workspace.rglob("*"),
+        key=lambda p: (
+            p.relative_to(workspace).parts[0] not in {"context", "config", "inputs"},
+            p.suffix not in {".md", ".json", ".txt", ".yaml", ".yml", ".toml"},
+            p,
+        ),
+    )
+    for path in files:
+        if not path.is_file() or "__pycache__" in path.parts or path.name == "Dockerfile" or path.suffix == ".pyc":
+            continue
+        rel = path.relative_to(workspace)
+        size = path.stat().st_size
+        manifest.append(f"{rel} ({size} bytes)")
+        if path.suffix.lower() not in _WORKSPACE_TEXT_SUFFIXES:
+            continue
+        is_context = rel.parts[0] == "context"
+        if not is_context and (len(previews) >= 16 or size > 16000):
+            continue
+        if not path.resolve().is_relative_to(workspace):
+            raise ValueError(f"Workspace evidence points outside the learner workspace: {rel}")
+        with path.open(encoding="utf-8", errors="strict" if is_context else "replace") as file:
+            body = file.read(remaining + 1 if is_context else 3501)
+        if is_context:
+            remaining -= len(body)
+            if remaining < 0:
+                raise ValueError(f"Complete learner context exceeds {_MAX_WORKSPACE_CONTEXT_CHARS} characters at {rel}")
+            context.append(f"### /workspace/{rel}\n```\n{body}\n```")
+        else:
+            suffix = "\n[preview truncated]" if len(body) > 3500 else ""
+            previews.append(f"### /workspace/{rel}\n```\n{body[:3500]}\n```{suffix}")
+    return manifest, context + previews
+
+
 def run_blind_parity_judge(
     bundle_dir: Path,
     *,
@@ -441,33 +484,8 @@ def run_blind_parity_judge(
         ensure_distinct_model_families(author_model, fallback_reviewer_model)
 
     instruction = (bundle_dir / "instruction.md").read_text(encoding="utf-8")
-    ws_dir = resolve_bundle_workspace_dir(bundle_dir)
-    ws_manifest: list[str] = []
-    ws_snippets: list[str] = []
-    if ws_dir.is_dir():
-        all_ws_files = [
-            p for p in sorted(ws_dir.rglob("*"))
-            if p.is_file() and "__pycache__" not in p.parts and p.name != "Dockerfile" and p.suffix != ".pyc"
-        ]
-        for p in all_ws_files:
-            rel = p.relative_to(ws_dir).as_posix()
-            ws_manifest.append(f"{rel} ({p.stat().st_size} bytes)")
-        # Prioritize context/, config/, inputs/ schema & repro files first so blind judge always sees relocated specs!
-        prioritized = sorted(
-            all_ws_files,
-            key=lambda p: (
-                0 if p.relative_to(ws_dir).as_posix().startswith(("context/", "config/", "inputs/")) else 1,
-                0 if p.suffix in {".md", ".json", ".txt", ".yaml", ".yml", ".toml"} else 1,
-                p.relative_to(ws_dir).as_posix(),
-            ),
-        )
-        for p in prioritized:
-            rel = p.relative_to(ws_dir).as_posix()
-            if len(ws_snippets) < 16 and p.stat().st_size <= 16000 and p.suffix in {".py", ".json", ".yaml", ".yml", ".toml", ".sh", ".sql", ".csv", ".txt", ".log", ".md"}:
-                snippet = p.read_text(encoding="utf-8", errors="ignore")[:3500]
-                ws_snippets.append(f"### /workspace/{rel}\n```\n{snippet}\n```")
-
     try:
+        ws_manifest, ws_snippets = _blind_workspace_evidence(resolve_bundle_workspace_dir(bundle_dir.resolve()))
         test_blobs = _blind_verifier_evidence(bundle_dir.resolve() / "tests")
     except (OSError, ValueError, SyntaxError, TypeError, RecursionError) as exc:
         return ParityVerdict(
@@ -504,7 +522,7 @@ def run_blind_parity_judge(
     user_prompt = (
         f"Task ID: {bundle_dir.name}\n\n"
         f"## instruction.md\n```markdown\n{instruction[:12000]}\n```\n\n"
-        f"## /workspace/ File Manifest ({len(ws_manifest)} files)\n"
+        f"## /workspace/ File Manifest (showing {min(120, len(ws_manifest))} of {len(ws_manifest)} files)\n"
         + "\n".join(f"- {m}" for m in ws_manifest[:120])
         + ("\n\n## /workspace/ Starter File Previews\n" + "\n\n".join(ws_snippets) if ws_snippets else "")
         + "\n\n## Hidden Verifier (`tests/`)\n"

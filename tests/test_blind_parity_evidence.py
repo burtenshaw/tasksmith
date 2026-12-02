@@ -81,3 +81,41 @@ def test_unresolved_selected_node_is_reported(tmp_path):
     verdict = gate.run_blind_parity_judge(tmp_path, llm_client=reviewer)
     assert verdict.verdict == "ERROR" and not reviewer.prompts
     assert "Case::test_missing" in verdict.summary
+
+
+def test_judge_gets_complete_relocated_specification(tmp_path):
+    source = bundle(tmp_path, ["tests/test_calc.py"])
+    (source / "tests/test_calc.py").write_text("def test_calc(): assert True\n")
+    context = tmp_path / "environment/context"
+    context.mkdir(parents=True)
+    (context / "repro_notes.txt").write_text("sample input row\n" * 1100 + "Final rounding rule.")
+    reviewer = Reviewer()
+    assert gate.run_blind_parity_judge(tmp_path, llm_client=reviewer).passed
+    assert "Final rounding rule." in reviewer.prompts[0]
+
+
+def test_judge_reports_an_oversized_context_before_review(tmp_path, monkeypatch):
+    source = bundle(tmp_path, ["tests/test_calc.py"])
+    (source / "tests/test_calc.py").write_text("def test_calc(): assert True\n")
+    context = tmp_path / "environment/context"
+    context.mkdir(parents=True)
+    (context / "rules.md").write_text("condition\n" * 400)
+    monkeypatch.setattr(gate, "_MAX_WORKSPACE_CONTEXT_CHARS", 1024, raising=False)
+    reviewer = Reviewer()
+    verdict = gate.run_blind_parity_judge(tmp_path, llm_client=reviewer)
+    assert verdict.verdict == "ERROR" and not reviewer.prompts
+    assert "context/rules.md" in verdict.summary
+
+
+def test_workspace_context_cannot_disclose_external_files(tmp_path):
+    source = bundle(tmp_path, ["tests/test_calc.py"])
+    (source / "tests/test_calc.py").write_text("def test_calc(): assert True\n")
+    context = tmp_path / "environment/context"
+    context.mkdir(parents=True)
+    oracle = tmp_path / "solution.txt"
+    oracle.write_text("hidden reference")
+    (context / "rules.txt").symlink_to(oracle)
+    reviewer = Reviewer()
+    verdict = gate.run_blind_parity_judge(tmp_path, llm_client=reviewer)
+    assert verdict.verdict == "ERROR" and not reviewer.prompts
+    assert "context/rules.txt" in verdict.summary
