@@ -283,25 +283,40 @@ def ast_like_identifiers(line: str) -> list[str]:
 
 
 def ablate_symbols_in_file(source_text: str, symbols_in_file: Sequence[PythonSymbolInfo]) -> str:
-    """Replace the executable bodies of `symbols_in_file` with `raise NotImplementedError(...)` preserving docstrings & signatures."""
+    """Replace the executable bodies of `symbols_in_file` with `raise NotImplementedError(...)` preserving docstrings & signatures.
+
+    Resolves exact line boundaries against `source_text`'s own AST by `(class_name, func_name)` so line shifts
+    between `defective_ws` and `head_ws` never slice mid-expression.
+    """
     if not symbols_in_file:
         return source_text
+    target_keys = {(s.class_name, s.func_name): s.qualname for s in symbols_in_file}
+    mod = ast.parse(source_text)
+    spans: list[tuple[int, int, str]] = []
+    for node in mod.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno:
+            qname = target_keys.get((None, node.name))
+            if qname is not None:
+                spans.append((_first_stmt_after_docstring(node.body), node.end_lineno, qname))
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.end_lineno:
+                    qname = target_keys.get((node.name, item.name))
+                    if qname is not None:
+                        spans.append((_first_stmt_after_docstring(item.body), item.end_lineno, qname))
+
+    if not spans:
+        return source_text
+
     lines = source_text.splitlines(keepends=True)
-    # Process bottom-up so line numbers of earlier symbols stay exact!
-    ordered = sorted(symbols_in_file, key=lambda s: s.lineno, reverse=True)
-    for sym in ordered:
-        start_idx = sym.body_start_lineno - 1
-        end_idx = sym.end_lineno
-        if start_idx < 0 or start_idx >= len(lines) or end_idx > len(lines):
+    for b_start, b_end, qname in sorted(spans, key=lambda x: x[0], reverse=True):
+        start_idx = b_start - 1
+        if start_idx < 0 or start_idx >= len(lines) or b_end > len(lines):
             continue
         first_body_line = lines[start_idx]
-        indent = first_body_line[: len(first_body_line) - len(first_body_line.lstrip(" \t"))]
-        if not indent:
-            indent = "    "
-        stub_line = f'{indent}raise NotImplementedError("Subgraph reconstruction required: {sym.qualname}")\n'
-        lines[start_idx:end_idx] = [stub_line]
+        indent = first_body_line[: len(first_body_line) - len(first_body_line.lstrip(" \t"))] or "    "
+        lines[start_idx:b_end] = [f'{indent}raise NotImplementedError("Subgraph reconstruction required: {qname}")\n']
     updated = "".join(lines)
-    # Verify syntax validity of ablated file
     ast.parse(updated)
     return updated
 
