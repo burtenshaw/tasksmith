@@ -683,7 +683,7 @@ class LocalSubprocessBackend:
 
             if agent_script_path is not None and agent_script_path.is_file():
                 sol_copy = Path(agent_root_s) / "solution"
-                if (bundle_dir / "solution").is_dir():
+                if control_name != "valid_alt_probe" and (bundle_dir / "solution").is_dir():
                     shutil.copytree(bundle_dir / "solution", sol_copy)
                 script_text = agent_script_path.read_text(encoding="utf-8")
                 rewritten = (
@@ -933,8 +933,10 @@ class HFSandboxBackend:
                     )
                     agent_sbx_id = getattr(sbx_a, "id", getattr(sbx_a, "host_id", None))
                     mtimes_ok, git_ok = self._stage_workspace(sbx_a, bundle_dir, toml_data)
+                    if not git_ok:
+                        raise RuntimeError("Could not verify clean agent workspace before running control")
 
-                    if (bundle_dir / "solution").is_dir():
+                    if control_name != "valid_alt_probe" and (bundle_dir / "solution").is_dir():
                         self._upload_b64_tar(sbx_a, _pack_tar_gz(bundle_dir / "solution"), "/solution")
                     self._write_remote_file(
                         sbx_a, "/tmp/_tasksmith_agent_step.sh", agent_script_path.read_text(encoding="utf-8")

@@ -352,6 +352,16 @@ def test_track2_solution_first_executes_sandbox_before_test_alignment(tmp_path: 
     step3_user_msg = mock_llm.calls[1]["messages"][1]["content"]
     assert "2000" in step3_user_msg and "1800" in step3_user_msg
 
+    # Even an otherwise correct alternative must work without the oracle files.
+    alt_probe = child / "probes" / "valid_alternative.sh"
+    independent = alt_probe.read_text()
+    alt_probe.write_text("test -r /solution/solve.sh || exit 1\n" + independent)
+    borrowed = backend.run_separate_verifier_trial(
+        child, control_name="valid_alt_probe", agent_script_path=alt_probe, expected_reward=1,
+    )
+    assert not borrowed.passed
+    alt_probe.write_text(independent)
+
     # Verify gate catches a weak verifier where Known-Wrong Probe passes!
     (child / "probes" / "known_wrong.sh").write_text(
         (child / "probes" / "valid_alternative.sh").read_text(encoding="utf-8"),
