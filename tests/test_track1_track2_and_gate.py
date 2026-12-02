@@ -27,6 +27,11 @@ class MockRouterLLMClient:
             kwargs["trajectory"].log(kwargs.get("stage_label", "mock"), {"model": model, "response": content})
         return {"model": model, "content": content, "finish_reason": "stop", "usage": {}, "elapsed_sec": 0.01}
 
+    def complete_file_blocks(self, *, model: str, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, str]:
+        from tasksmith.llm import parse_file_blocks
+        resp = self.complete(model=model, messages=messages, **kwargs)
+        return parse_file_blocks(resp["content"])
+
 
 def _build_synthetic_track1_parent(root: Path) -> Path:
     parent = root / "parent-calc-repo"

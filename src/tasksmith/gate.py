@@ -431,6 +431,21 @@ class SandboxBackend(Protocol):
     ) -> ControlTrialReceipt: ...
 
 
+def _summarize_verifier_output(combined_out: str, max_chars: int = 3600) -> str:
+    """Extract pytest FAILURES/ERRORS tracebacks first so repair always sees exact AssertionErrors."""
+    idx = combined_out.find("== FAILURES ==")
+    if idx == -1:
+        idx = combined_out.find("== ERRORS ==")
+    if idx != -1:
+        focused = combined_out[idx:]
+        if len(focused) <= max_chars:
+            return focused.strip()
+        return (focused[: max_chars - 600] + "\n...[truncated]...\n" + focused[-550:]).strip()
+    if len(combined_out) <= max_chars:
+        return combined_out.strip()
+    return (combined_out[:900] + "\n...[truncated]...\n" + combined_out[-(max_chars - 950) :]).strip()
+
+
 def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_json: str, stdout: str) -> tuple[int, int, bool]:
     """Extract `(executed_tests, failed_tests, behavioral_failure_verified)` from verifier artifacts."""
     if junit_xml.strip():
@@ -807,7 +822,7 @@ class HFSandboxBackend:
                         pack_res = sbx_a.run(
                             f"test -e {shlex.quote(src_path)} && tar -C {shlex.quote(src_path)} "
                             f"--exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='.git' "
-                            f"-czf - . | base64 -w 0",
+                            f"-czf - . | base64 | tr -d '\\n'",
                             shell=True,
                             check=False,
                             timeout=60.0,
@@ -877,6 +892,7 @@ class HFSandboxBackend:
                     + (ver_exec.stderr or "")
                     + "\n"
                     + art_map.get("stderr.txt", "")
+                    + ("\nRESULT_JSON:" + art_map["result.json"] if "result.json" in art_map else "")
                 )
                 exec_n, fail_n, beh_ok = _parse_executed_and_failed_tests(
                     art_map.get("junit.xml") or art_map.get("results.xml", ""),
@@ -907,7 +923,7 @@ class HFSandboxBackend:
                     agent_sandbox_id=agent_sbx_id,
                     verifier_sandbox_id=ver_sbx_id,
                     wall_sec=round(time.perf_counter() - t0, 4),
-                    diagnostic=combined_out[-1800:].strip(),
+                    diagnostic=_summarize_verifier_output(combined_out),
                 )
             finally:
                 self._delete_sandbox_safely(sbx_v)
@@ -1015,7 +1031,7 @@ def run_five_control_gate(
                 failure_reason=(
                     f"{ctrl_name} expected reward={exp_rew}, got actual_reward={receipt.actual_reward}, "
                     f"executed_tests={receipt.executed_tests}, behavioral_ok={receipt.behavioral_failure_verified}\n"
-                    f"{receipt.diagnostic[:1000]}"
+                    f"{receipt.diagnostic[:3600]}"
                 ),
                 holdout_screen=holdout_res,
                 partition_report=part_report,

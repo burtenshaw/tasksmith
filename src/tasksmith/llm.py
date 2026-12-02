@@ -27,6 +27,7 @@ _FILE_BLOCK_RE = re.compile(
     r"<<<FILE:\s*([^\n>]+?)\s*>>>\r?\n(.*?)\r?\n<<<END_FILE>>>",
     re.DOTALL,
 )
+_FILE_HEADER_RE = re.compile(r"^<<<FILE:\s*([^\n>]+?)\s*>>>[ \t]*\r?$", re.MULTILINE)
 
 _FAMILY_ALIASES = {
     "deepseek-ai": "deepseek",
@@ -248,21 +249,99 @@ class RouterLLMClient:
         assert last_err is not None
         raise last_err
 
+    def complete_file_blocks(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        max_tokens: int = 16384,
+        temperature: float = 0.15,
+        timeout: float | None = None,
+        extra_body: dict[str, Any] | None = None,
+        trajectory: TrajectoryLogger | None = None,
+        stage_label: str = "llm_file_blocks",
+    ) -> dict[str, str]:
+        """Call `complete()` expecting `<<<FILE: ...>>>` blocks, retrying once if prose omitted/truncated markers."""
+        augmented = [dict(m) for m in messages]
+        if augmented and augmented[-1].get("role") == "user":
+            augmented[-1]["content"] = (
+                augmented[-1]["content"].rstrip()
+                + "\n\nCRITICAL OUTPUT RULE: Begin line 1 of your response IMMEDIATELY with `<<<FILE: ...>>>` "
+                "(emit ZERO prose, ZERO analysis, and ZERO scratchpad text outside `<<<FILE: path>>> ... <<<END_FILE>>>` blocks)."
+            )
+
+        last_parse_err: Exception | None = None
+        for attempt in range(2):
+            call_msgs = augmented
+            if attempt == 1:
+                call_msgs = [
+                    *augmented,
+                    {
+                        "role": "user",
+                        "content": (
+                            "FORMAT ERROR: Your previous response omitted `<<<FILE: path>>>` blocks or truncated in prose. "
+                            "Start line 1 IMMEDIATELY with `<<<FILE: relative/path>>>` followed by file contents and `<<<END_FILE>>>`. "
+                            "Include ZERO prose."
+                        ),
+                    },
+                ]
+            resp = self.complete(
+                model=model,
+                messages=call_msgs,
+                max_tokens=max_tokens,
+                temperature=temperature if attempt == 0 else 0.0,
+                timeout=timeout,
+                extra_body=extra_body,
+                trajectory=trajectory,
+                stage_label=stage_label if attempt == 0 else f"{stage_label}_fmt_retry",
+            )
+            try:
+                return parse_file_blocks(resp["content"])
+            except ValueError as exc:
+                last_parse_err = exc
+                continue
+        assert last_parse_err is not None
+        raise last_parse_err
+
+
+def _validate_rel_block_path(raw_rel: str) -> str:
+    cleaned = raw_rel.strip().strip("`").strip()
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    p = Path(cleaned)
+    if not cleaned or p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Unsafe relative path in generated file block: {raw_rel!r}")
+    return p.as_posix()
+
 
 def parse_file_blocks(text: str) -> dict[str, str]:
     """Parse `<<<FILE: rel/path>>> ... <<<END_FILE>>>` blocks with strict path traversal checks."""
     files: dict[str, str] = {}
     for match in _FILE_BLOCK_RE.finditer(text or ""):
-        raw_rel = match.group(1).strip().strip("`").strip()
-        if raw_rel.startswith("./"):
-            raw_rel = raw_rel[2:]
-        p = Path(raw_rel)
-        if not raw_rel or p.is_absolute() or ".." in p.parts:
-            raise ValueError(f"Unsafe relative path in generated file block: {raw_rel!r}")
+        rel = _validate_rel_block_path(match.group(1))
         body = match.group(2)
         if not body.endswith("\n"):
             body += "\n"
-        files[p.as_posix()] = body
+        files[rel] = body
+
+    if files:
+        return files
+
+    # Resilient fallback when `<<<FILE: path>>>` headers are emitted without `<<<END_FILE>>>`
+    headers = list(_FILE_HEADER_RE.finditer(text or ""))
+    for idx, hm in enumerate(headers):
+        rel = _validate_rel_block_path(hm.group(1))
+        start = hm.end() + (1 if hm.end() < len(text) and text[hm.end()] == "\n" else 0)
+        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(text)
+        chunk = text[start:end].rstrip()
+        if chunk.endswith("<<<END_FILE>>>"):
+            chunk = chunk[: -len("<<<END_FILE>>>")].rstrip()
+        elif chunk.endswith("\n>>>"):
+            chunk = chunk[:-4].rstrip()
+        if not chunk.endswith("\n"):
+            chunk += "\n"
+        files[rel] = chunk
+
     if not files:
         raise ValueError("No `<<<FILE: ...>>>` blocks found in model output")
     return files

@@ -31,7 +31,6 @@ from tasksmith.llm import (
     DEFAULT_REVIEWER_MODEL,
     RouterLLMClient,
     TrajectoryLogger,
-    parse_file_blocks,
 )
 from tasksmith.models import EvolutionEffort, GateReceipt
 from tasksmith.operator_loader import format_contrastive_examples, load_operator_pack
@@ -105,27 +104,17 @@ def _prepare_track2_child_base(
             shutil.move(str(item), str(dest))
         tmp.rmdir()
 
-    # Standardize task.toml for Harbor separate-verifier execution on HF Sandbox
+    # Standardize task.toml for Harbor separate-verifier execution on HF Sandbox:
+    # always transfer `/workspace` (excluding bytecode/caches) so both `/workspace/outputs/`
+    # deliverables and `/workspace/inputs/` non-mutation invariants are faithfully verified!
     old_toml = tomllib.loads((child_dir / "task.toml").read_text(encoding="utf-8")) if (child_dir / "task.toml").is_file() else {}
     meta = old_toml.get("metadata") or {}
-    artifacts = old_toml.get("artifacts") or [{"source": "/workspace"}]
-    art_lines: list[str] = []
-    for art in artifacts:
-        if isinstance(art, dict) and art.get("source"):
-            art_lines.append("[[artifacts]]")
-            art_lines.append(f'source = {json.dumps(art["source"])}')
-            if art.get("exclude"):
-                art_lines.append(f'exclude = {json.dumps(art["exclude"])}')
-            art_lines.append("")
-
-    # Ensure `/workspace` is captured if parent had no explicit `[[artifacts]]` (e.g. SETA / TermGrade)
-    if not art_lines:
-        art_lines = [
-            "[[artifacts]]",
-            'source = "/workspace"',
-            'exclude = ["__pycache__", "*.pyc", ".pytest_cache"]',
-            "",
-        ]
+    art_lines = [
+        "[[artifacts]]",
+        'source = "/workspace"',
+        'exclude = ["__pycache__", "*.pyc", ".pytest_cache"]',
+        "",
+    ]
 
     cat = str(meta.get("category") or "terminal-workflow")
     lic = str(meta.get("license") or (meta.get("apex_gap") or {}).get("source_license") or "Apache-2.0")
@@ -214,7 +203,6 @@ def observe_solution_in_sandbox(
                 sandbox_backend._upload_b64_tar(sbx, _pack_tar_gz(bundle_dir / "solution"), "/solution")
                 sbx.run("chmod +x /solution/solve.sh", shell=True, check=False, timeout=15.0)
 
-                run1 = sbx.run("bash /solution/solve.sh", shell=True, cwd="/workspace", check=False, timeout=180.0)
                 snap_script = (
                     "import hashlib, json, pathlib\n"
                     "ws = pathlib.Path('/workspace')\n"
@@ -223,11 +211,15 @@ def observe_solution_in_sandbox(
                     "    if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc':\n"
                     "        rel = p.relative_to(ws).as_posix()\n"
                     "        raw = p.read_bytes()\n"
-                    "        preview = raw[:4000].decode('utf-8', 'ignore') if p.suffix in {'.json','.csv','.txt','.log','.md','.yaml','.yml','.jsonl','.tsv','.xml','.sql','.ini','.conf'} else ''\n"
+                    "        preview = raw[:12000].decode('utf-8', 'ignore') if p.suffix in {'.json','.csv','.txt','.log','.md','.yaml','.yml','.jsonl','.tsv','.xml','.sql','.ini','.conf','.sh','.py'} else ''\n"
                     "        out[rel] = {'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(), 'preview': preview}\n"
                     "print(json.dumps(out))\n"
                 )
                 sandbox_backend._write_remote_file(sbx, "/tmp/_obs.py", snap_script, mode="644")
+                s0 = sbx.run("python3 /tmp/_obs.py", shell=True, check=False, timeout=30.0)
+                state0 = json.loads(s0.stdout.strip().splitlines()[-1]) if (s0.exit_code == 0 and (s0.stdout or "").strip()) else {}
+
+                run1 = sbx.run("bash /solution/solve.sh", shell=True, cwd="/workspace", check=False, timeout=180.0)
                 s1 = sbx.run("python3 /tmp/_obs.py", shell=True, check=False, timeout=30.0)
                 state1 = json.loads(s1.stdout.strip().splitlines()[-1]) if (s1.exit_code == 0 and (s1.stdout or "").strip()) else {}
 
@@ -240,6 +232,10 @@ def observe_solution_in_sandbox(
                     k for k in set(state1) | set(state2)
                     if state1.get(k, {}).get("sha256") != state2.get(k, {}).get("sha256")
                 )
+                changed_or_created = {
+                    k: v for k, v in sorted(state1.items())
+                    if state0.get(k, {}).get("sha256") != v.get("sha256")
+                }
                 return {
                     "run1_rc": run1.exit_code,
                     "run1_stdout": (run1.stdout or "")[-1500:],
@@ -247,7 +243,8 @@ def observe_solution_in_sandbox(
                     "run2_rc": run2.exit_code,
                     "idempotent": (run1.exit_code == 0 and run2.exit_code == 0 and len(drifted) == 0),
                     "non_idempotent_files": drifted,
-                    "workspace_after_solve": state1,
+                    "created_or_modified_files": changed_or_created,
+                    "unchanged_starter_file_count": len(state0) - len(set(state0) & set(changed_or_created)),
                 }
             finally:
                 sandbox_backend._delete_sandbox_safely(sbx)
@@ -263,7 +260,6 @@ def observe_solution_in_sandbox(
         patched = script.replace("/workspace", str(ws_tmp)).replace("/solution", str(sol_tmp))
         run_sh = Path(tmp) / "_solve.sh"
         run_sh.write_text(patched, encoding="utf-8")
-        r1 = subprocess.run(["bash", str(run_sh)], cwd=str(ws_tmp), capture_output=True, text=True, timeout=60)
 
         def _snap() -> dict[str, Any]:
             import hashlib
@@ -274,14 +270,17 @@ def observe_solution_in_sandbox(
                     res[p.relative_to(ws_tmp).as_posix()] = {
                         "size": len(raw),
                         "sha256": hashlib.sha256(raw).hexdigest(),
-                        "preview": raw[:4000].decode("utf-8", "ignore"),
+                        "preview": raw[:12000].decode("utf-8", "ignore"),
                     }
             return res
 
+        st0 = _snap()
+        r1 = subprocess.run(["bash", str(run_sh)], check=False, cwd=str(ws_tmp), capture_output=True, text=True, timeout=60)
         st1 = _snap()
-        r2 = subprocess.run(["bash", str(run_sh)], cwd=str(ws_tmp), capture_output=True, text=True, timeout=60)
+        r2 = subprocess.run(["bash", str(run_sh)], check=False, cwd=str(ws_tmp), capture_output=True, text=True, timeout=60)
         st2 = _snap()
         drifted = sorted(k for k in set(st1) | set(st2) if st1.get(k, {}).get("sha256") != st2.get(k, {}).get("sha256"))
+        changed_or_created = {k: v for k, v in sorted(st1.items()) if st0.get(k, {}).get("sha256") != v.get("sha256")}
         return {
             "run1_rc": r1.returncode,
             "run1_stdout": r1.stdout[-1500:],
@@ -289,7 +288,8 @@ def observe_solution_in_sandbox(
             "run2_rc": r2.returncode,
             "idempotent": (r1.returncode == 0 and r2.returncode == 0 and len(drifted) == 0),
             "non_idempotent_files": drifted,
-            "workspace_after_solve": st1,
+            "created_or_modified_files": changed_or_created,
+            "unchanged_starter_file_count": len(st0) - len(set(st0) & set(changed_or_created)),
         }
 
 
@@ -391,7 +391,7 @@ def evolve_track2_bundle(
             "4. `instruction.md` MUST be 90 to 165 words (hard gate: 80..180 words), colleague-handoff style, omitting internal `.py` module paths while putting any schemas/configs into `workspace/`.\n"
             "5. Emit `solution/solve.sh`, `tests/test_outputs.py` (>= 5 deterministic pytest functions, offline stdlib/preinstalled pkgs only, ZERO undocumented hidden literals!), `probes/known_wrong.sh` (incomplete/wrong solution scoring 0), and `probes/valid_alternative.sh` (distinct clean implementation scoring 1)."
         )
-        build_resp = llm_client.complete(
+        build_files = llm_client.complete_file_blocks(
             model=author_model,
             messages=[
                 {"role": "system", "content": build_sys},
@@ -404,13 +404,13 @@ def evolve_track2_bundle(
                     ),
                 },
             ],
-            max_tokens=14336,
+            max_tokens=16384,
             temperature=0.2,
             extra_body={"reasoning_effort": "none"},
             trajectory=traj,
             stage_label="track2_seta_build",
         )
-        _apply_track2_files(child_dir, ws_dir, parse_file_blocks(build_resp["content"]))
+        _apply_track2_files(child_dir, ws_dir, build_files)
         sys_for_repair = build_sys
 
     else:
@@ -436,12 +436,18 @@ def evolve_track2_bundle(
             f"{op_dag.prompt_text.strip()}\n\n{op_con.prompt_text.strip()}\n\n{examples_block}\n\n"
             "SOLUTION-FIRST STAGE 1 INSTRUCTIONS:\n"
             "Before writing `tests/` or finalizing `instruction.md`, design and emit ONLY:\n"
-            "- New/updated starter files under `workspace/...` (e.g. downstream input fixtures, messy/corrupted adversarial rows, policy/schema config files so `/workspace/` holds rich structural context),\n"
+            "- Any NEW or MODIFIED starter files under `workspace/...` (do NOT re-emit unchanged parent files such as `apps.py` or binary `.xlsx`/`.pdf`/`.docx` fixtures — they are already copied into `/workspace/`!),\n"
             "- Complete, deterministic, IDEMPOTENT `solution/solve.sh` (and optional `solution/*.py` helper scripts) that solves BOTH the parent workflow AND the appended dependent downstream stage while respecting all tightened constraints.\n"
             f"- CRITICAL: Ensure all graded deliverables are written inside {json.dumps(artifact_paths)} (which is what the separate verifier receives) and run cleanly offline with zero network calls.\n"
-            "Emit ONLY `<<<FILE: workspace/...>>>` and `<<<FILE: solution/...>>>` blocks now."
+            "OUTPUT FORMAT (STRICT — NO PROSE OUTSIDE BLOCKS):\n"
+            "<<<FILE: workspace/path/to/file>>>\n"
+            "<raw contents>\n"
+            "<<<END_FILE>>>\n"
+            "<<<FILE: solution/solve.sh>>>\n"
+            "#!/bin/bash\nset -euo pipefail\n...\n"
+            "<<<END_FILE>>>"
         )
-        step1_resp = llm_client.complete(
+        step1_files = llm_client.complete_file_blocks(
             model=author_model,
             messages=[
                 {"role": "system", "content": step1_sys},
@@ -451,17 +457,17 @@ def evolve_track2_bundle(
                         f"Parent Task ID: `{parent_dir.name}` -> Child Task ID: `{child_task_id}`\n"
                         f"Separate-verifier artifact path(s): {json.dumps(artifact_paths)}\n\n"
                         f"## Parent Harbor Bundle\n{parent_snapshot}\n\n"
-                        "Emit the extended `workspace/...` fixtures and idempotent `solution/solve.sh` now."
+                        "Emit ONLY the new/modified `workspace/...` files and `solution/...` scripts wrapped in `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks now."
                     ),
                 },
             ],
-            max_tokens=12288,
+            max_tokens=16384,
             temperature=0.2,
             extra_body={"reasoning_effort": "none"},
             trajectory=traj,
             stage_label="track2_step1_solution_first",
         )
-        _apply_track2_files(child_dir, ws_dir, parse_file_blocks(step1_resp["content"]))
+        _apply_track2_files(child_dir, ws_dir, step1_files)
         scrub_git_and_normalize_mtimes(child_dir)
 
         # STEP 2: Execute `solution/solve.sh` inside isolated Sandbox & observe ground-truth outputs + idempotency!
@@ -470,7 +476,7 @@ def evolve_track2_bundle(
 
         # If Step 1 solution failed or wasn't idempotent, run 1 immediate solution fix before test alignment!
         if observation["run1_rc"] != 0 or not observation["idempotent"]:
-            fix_sol = llm_client.complete(
+            fix_files = llm_client.complete_file_blocks(
                 model=author_model,
                 messages=[
                     {"role": "system", "content": step1_sys},
@@ -486,13 +492,13 @@ def evolve_track2_bundle(
                         ),
                     },
                 ],
-                max_tokens=8192,
+                max_tokens=16384,
                 temperature=0.1,
                 extra_body={"reasoning_effort": "none"},
                 trajectory=traj,
                 stage_label="track2_step2_solution_fix",
             )
-            _apply_track2_files(child_dir, ws_dir, parse_file_blocks(fix_sol["content"]))
+            _apply_track2_files(child_dir, ws_dir, fix_files)
             scrub_git_and_normalize_mtimes(child_dir)
             observation = observe_solution_in_sandbox(child_dir, sandbox_backend)
             traj.log("track2_step2_sandbox_observation_post_fix", observation)
@@ -500,22 +506,21 @@ def evolve_track2_bundle(
         # STEP 3: Align `tests/test_outputs.py`, `instruction.md`, and `probes/{known_wrong,valid_alternative}.sh` to observed execution!
         step3_sys = (
             "SOLUTION-FIRST STAGE 3 (ALIGN VERIFIER & INSTRUCTION TO OBSERVED EXECUTION):\n"
-            "You are given the EXACT ground-truth files and values produced by running `solution/solve.sh` inside the sandbox.\n"
+            "You are given the EXACT ground-truth files and values created/modified by running `solution/solve.sh` inside the sandbox.\n"
             "Emit `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks for:\n"
-            "1. `instruction.md`: STRICTLY 90 to 165 words (hard gate: 80..180 words!), colleague-handoff style. "
-            "Omit internal `.py` module paths discoverable in `/workspace/`, NEVER leak `# BUG` or solution steps, and ensure "
-            "100% of tested outputs, keys, filenames, rounding/tie-break rules, and edge behaviors are determined by `instruction.md` UNION `/workspace/`!\n"
+            "1. `instruction.md`: STRICTLY 95 to 155 words (hard gate: 80..180 words!), colleague-handoff style. "
+            "Omit internal `.py` module paths discoverable in `/workspace/`, NEVER leak `# BUG` or solution steps, and put all detailed JSON field schemas / rounding / tie-break / quarantine codes into a `/workspace/` spec/policy file (e.g. `workspace/inputs/SPEC.md` or `policy.json`) so `instruction.md` stays concise while `instruction.md` UNION `/workspace/` 100% determines every tested detail!\n"
             "2. `tests/test_outputs.py`: >= 6 deterministic `def test_*():` functions verifying:\n"
-            "   - Upstream + appended downstream DAG deliverable values matching the observed ground truth,\n"
-            "   - Adversarial/malformed record handling & quantitative precision tolerances,\n"
-            "   - Protected-state / non-mutation or idempotency invariants.\n"
-            f"   Remember: the separate verifier sees `/workspace` starter files PLUS the agent's {json.dumps(artifact_paths)}.\n"
+            "   - EXACT ground-truth values, exact record sets/counts (never loose subset checks!), and per-entity allocations directly from the Observed Ground-Truth Sandbox Outputs,\n"
+            "   - Adversarial/malformed record quarantine & quantitative conservation invariants,\n"
+            "   - Protected-state / non-mutation of `/workspace/inputs/` and absence of duplicate output records.\n"
+            "   - CRITICAL SEPARATE-VERIFIER RULE: `/solution/` DOES NOT EXIST inside the verifier container! NEVER reference `/solution/` in `tests/test_outputs.py` (unless testing an agent-delivered CLI in `/workspace/`).\n"
             "3. `probes/known_wrong.sh`: `#!/bin/bash\\nset -euo pipefail` script producing a plausible partial/naive output (e.g. omitting downstream stage or violating tightened constraint) that MUST FAIL `tests/test_outputs.py` (reward 0).\n"
-            "4. `probes/valid_alternative.sh`: `#!/bin/bash\\nset -euo pipefail` script computing the valid deliverables via an independent Python/shell implementation (NOT invoking `/solution/solve.sh`!) that MUST PASS `tests/test_outputs.py` (reward 1)."
+            "4. `probes/valid_alternative.sh`: `#!/bin/bash\\nset -euo pipefail` script computing the valid deliverables via an independent Python/shell implementation (NEVER invoking `/solution/`) that MUST PASS `tests/test_outputs.py` (reward 1)."
         )
-        obs_json = json.dumps(observation, indent=2)[:20000]
+        obs_json = json.dumps(observation, indent=2)[:28000]
         cur_sol = (child_dir / "solution" / "solve.sh").read_text(encoding="utf-8", errors="ignore")[:8000]
-        step3_resp = llm_client.complete(
+        step3_files = llm_client.complete_file_blocks(
             model=author_model,
             messages=[
                 {"role": "system", "content": step3_sys},
@@ -530,13 +535,13 @@ def evolve_track2_bundle(
                     ),
                 },
             ],
-            max_tokens=14336,
+            max_tokens=16384,
             temperature=0.15,
             extra_body={"reasoning_effort": "none"},
             trajectory=traj,
             stage_label="track2_step3_align_tests_and_spec",
         )
-        _apply_track2_files(child_dir, ws_dir, parse_file_blocks(step3_resp["content"]))
+        _apply_track2_files(child_dir, ws_dir, step3_files)
         sys_for_repair = step3_sys
 
     # Gate + Bounded Closed-Loop Repair
@@ -570,30 +575,44 @@ def evolve_track2_bundle(
                 rel_out = rel
             snap_parts.append(f"<<<FILE: {rel_out}>>>\n{p.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>")
 
+        obs_block = (
+            f"\n\nOBSERVED GROUND-TRUTH SANDBOX OUTPUTS FROM `solution/solve.sh`:\n```json\n{json.dumps(observation, indent=2)[:20000]}\n```"
+            if observation is not None
+            else ""
+        )
         repair_prompt = (
             f"Your Track 2 Harbor bundle `{child_task_id}` FAILED the 5-control + cross-family parity gate at stage "
             f"`{last_receipt.failure_stage}` (round {repair_round + 1}/{max_repairs}).\n\n"
             f"EXACT DIAGNOSTIC:\n{last_receipt.failure_reason}\n\n"
             "Fix the root cause cleanly while preserving:\n"
-            f"- `instruction.md` strictly 90..165 words (current words={last_receipt.partition_report.word_count}), zero internal `.py` module paths, zero `# BUG` hints.\n"
-            "- 100% spec-to-test parity (`instruction.md` UNION `/workspace/` determines every tested key/path/rule; zero shortcuts).\n"
+            f"- `instruction.md` strictly 95..155 words (current words={last_receipt.partition_report.word_count}), zero internal `.py` module paths, zero `# BUG` hints (move verbose schemas/rules into `workspace/...`!).\n"
+            "- 100% spec-to-test parity (`instruction.md` UNION `/workspace/` determines every tested key/path/rule; exact set/dict/value assertions with zero shortcuts; NEVER reference `/solution/` inside `tests/`).\n"
             "- `No-Op = 0`, `Oracle = 1`, `Replay = 1`, `Known-Wrong Probe = 0` (syntax-valid behavioral failure), `Valid-Alternative Probe = 1`.\n"
-            "Return ONLY the modified `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks.\n\n"
-            "CURRENT BUNDLE FILES:\n" + "\n\n".join(snap_parts)[:64000]
+            "Return ONLY the modified `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks."
+            + obs_block
+            + "\n\nCURRENT BUNDLE FILES:\n"
+            + "\n\n".join(snap_parts)[:52000]
         )
-        rep = llm_client.complete(
-            model=author_model,
-            messages=[
-                {"role": "system", "content": sys_for_repair},
-                {"role": "user", "content": repair_prompt},
-            ],
-            max_tokens=12288,
-            temperature=0.1,
-            extra_body={"reasoning_effort": "none"},
-            trajectory=traj,
-            stage_label=f"track2_repair_r{repair_round + 1}",
-        )
-        _apply_track2_files(child_dir, ws_dir, parse_file_blocks(rep["content"]))
+        try:
+            rep_files = llm_client.complete_file_blocks(
+                model=author_model,
+                messages=[
+                    {"role": "system", "content": sys_for_repair},
+                    {"role": "user", "content": repair_prompt},
+                ],
+                max_tokens=16384,
+                temperature=0.1,
+                extra_body={"reasoning_effort": "none"},
+                trajectory=traj,
+                stage_label=f"track2_repair_r{repair_round + 1}",
+            )
+            _apply_track2_files(child_dir, ws_dir, rep_files)
+            # If solution/ was modified during Track 2 Treatment repair, refresh sandbox observation!
+            if observation is not None and any(k.startswith("solution/") for k in rep_files):
+                scrub_git_and_normalize_mtimes(child_dir)
+                observation = observe_solution_in_sandbox(child_dir, sandbox_backend)
+        except ValueError:
+            break
 
     assert last_receipt is not None
     meta = {

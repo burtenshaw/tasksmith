@@ -12,6 +12,7 @@ import ast
 import difflib
 import json
 import shutil
+import tempfile
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -29,7 +30,6 @@ from tasksmith.llm import (
     DEFAULT_REVIEWER_MODEL,
     RouterLLMClient,
     TrajectoryLogger,
-    parse_file_blocks,
 )
 from tasksmith.models import EvolutionEffort, GateReceipt
 from tasksmith.operator_loader import format_contrastive_examples, load_operator_pack
@@ -318,6 +318,20 @@ def materialize_parent_trees(parent_dir: Path) -> tuple[Path, Path, list[str], d
     return defective_ws, head_ws, source_roots, toml_data
 
 
+def build_merged_head_tree(parent_dir: Path, base_head_ws: Path, dest_dir: Path) -> Path:
+    """Construct the exact untouched merged human head tree by overlaying `solution/reference` onto `base_head_ws`."""
+    shutil.copytree(base_head_ws, dest_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+    ref_dir = parent_dir / "solution" / "reference"
+    if ref_dir.is_dir():
+        for p in sorted(ref_dir.rglob("*")):
+            if p.is_file():
+                rel = p.relative_to(ref_dir)
+                target = dest_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, target)
+    return dest_dir
+
+
 def _prepare_harbor_separate_verifier_base(parent_dir: Path, child_dir: Path, child_task_id: str) -> Path:
     """Copy a Track 1 parent into `child_dir` using Harbor's prebuilt-image upload layout (`environment/` without `Dockerfile`)."""
     if child_dir.exists():
@@ -450,9 +464,54 @@ def evolve_track1_bundle(
         effort=effort,
         screener=screener,
     )
-    defective_ws, head_ws, source_roots, _ = materialize_parent_trees(parent_dir)
+    defective_ws, raw_head_ws, source_roots, _ = materialize_parent_trees(parent_dir)
     parent_inst = (parent_dir / "instruction.md").read_text(encoding="utf-8")
 
+    with tempfile.TemporaryDirectory(prefix="ts-head-") as merged_tmp:
+        head_ws = build_merged_head_tree(parent_dir, raw_head_ws, Path(merged_tmp) / "head")
+        return _evolve_track1_with_head(
+            parent_dir,
+            child_dir,
+            child_task_id=child_task_id,
+            defective_ws=defective_ws,
+            head_ws=head_ws,
+            source_roots=source_roots,
+            parent_inst=parent_inst,
+            op_spec=op_spec,
+            operator_name=operator_name,
+            llm_client=llm_client,
+            sandbox_backend=sandbox_backend,
+            author_model=author_model,
+            reviewer_model=reviewer_model,
+            fallback_reviewer_model=fallback_reviewer_model,
+            effort=effort,
+            screener=screener,
+            max_repairs=max_repairs,
+            traj=traj,
+        )
+
+
+def _evolve_track1_with_head(
+    parent_dir: Path,
+    child_dir: Path,
+    *,
+    child_task_id: str,
+    defective_ws: Path,
+    head_ws: Path,
+    source_roots: list[str],
+    parent_inst: str,
+    op_spec: Any,
+    operator_name: str,
+    llm_client: RouterLLMClient,
+    sandbox_backend: SandboxBackend,
+    author_model: str,
+    reviewer_model: str,
+    fallback_reviewer_model: str | None,
+    effort: EvolutionEffort,
+    screener: HoldoutScreener | None,
+    max_repairs: int,
+    traj: TrajectoryLogger,
+) -> tuple[GateReceipt, dict[str, Any]]:
     # Prepare child directory base
     ws_dir = _prepare_harbor_separate_verifier_base(parent_dir, child_dir, child_task_id)
 
@@ -637,19 +696,19 @@ def evolve_track1_bundle(
                 dest.write_text(body, encoding="utf-8")
 
     # Initial authoring call
-    resp = llm_client.complete(
+    author_files = llm_client.complete_file_blocks(
         model=author_model,
         messages=[
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        max_tokens=12288,
+        max_tokens=16384,
         temperature=0.2,
         extra_body={"reasoning_effort": "none"},
         trajectory=traj,
         stage_label=f"track1_author_{operator_name}",
     )
-    _apply_author_files(parse_file_blocks(resp["content"]))
+    _apply_author_files(author_files)
 
     # If subgraph_ablation has coupled symbols and partial PR restoration fails, prefer deterministic partial-restore known_wrong probe if LLM omitted it
     if not (child_dir / "probes" / "known_wrong.sh").is_file() and ablated_symbols and orig_changed_rels:
@@ -708,20 +767,23 @@ def evolve_track1_bundle(
             f"CURRENT FILES:\n<<<FILE: instruction.md>>>\n{cur_inst.rstrip()}\n<<<END_FILE>>>\n\n"
             + "\n\n".join(ctx_blocks + probe_blocks)
         )
-        rep_resp = llm_client.complete(
-            model=author_model,
-            messages=[
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_prompt},
-                {"role": "user", "content": repair_msg},
-            ],
-            max_tokens=10240,
-            temperature=0.1,
-            extra_body={"reasoning_effort": "none"},
-            trajectory=traj,
-            stage_label=f"track1_repair_r{repair_round + 1}",
-        )
-        _apply_author_files(parse_file_blocks(rep_resp["content"]))
+        try:
+            rep_files = llm_client.complete_file_blocks(
+                model=author_model,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_prompt},
+                    {"role": "user", "content": repair_msg},
+                ],
+                max_tokens=16384,
+                temperature=0.1,
+                extra_body={"reasoning_effort": "none"},
+                trajectory=traj,
+                stage_label=f"track1_repair_r{repair_round + 1}",
+            )
+            _apply_author_files(rep_files)
+        except ValueError:
+            break
 
     assert last_receipt is not None
     meta = {
