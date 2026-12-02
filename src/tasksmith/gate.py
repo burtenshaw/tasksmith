@@ -318,13 +318,26 @@ def run_blind_parity_judge(
     ws_manifest: list[str] = []
     ws_snippets: list[str] = []
     if ws_dir.is_dir():
-        for p in sorted(ws_dir.rglob("*")):
-            if not p.is_file() or "__pycache__" in p.parts or p.name == "Dockerfile" or p.suffix == ".pyc":
-                continue
+        all_ws_files = [
+            p for p in sorted(ws_dir.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.name != "Dockerfile" and p.suffix != ".pyc"
+        ]
+        for p in all_ws_files:
             rel = p.relative_to(ws_dir).as_posix()
             ws_manifest.append(f"{rel} ({p.stat().st_size} bytes)")
-            if len(ws_snippets) < 12 and p.stat().st_size <= 8000 and p.suffix in {".py", ".json", ".yaml", ".toml", ".sh", ".sql", ".csv", ".txt", ".log", ".md"}:
-                snippet = p.read_text(encoding="utf-8", errors="ignore")[:1800]
+        # Prioritize context/, config/, inputs/ schema & repro files first so blind judge always sees relocated specs!
+        prioritized = sorted(
+            all_ws_files,
+            key=lambda p: (
+                0 if p.relative_to(ws_dir).as_posix().startswith(("context/", "config/", "inputs/")) else 1,
+                0 if p.suffix in {".md", ".json", ".txt", ".yaml", ".yml", ".toml"} else 1,
+                p.relative_to(ws_dir).as_posix(),
+            ),
+        )
+        for p in prioritized:
+            rel = p.relative_to(ws_dir).as_posix()
+            if len(ws_snippets) < 16 and p.stat().st_size <= 16000 and p.suffix in {".py", ".json", ".yaml", ".yml", ".toml", ".sh", ".sql", ".csv", ".txt", ".log", ".md"}:
+                snippet = p.read_text(encoding="utf-8", errors="ignore")[:3500]
                 ws_snippets.append(f"### /workspace/{rel}\n```\n{snippet}\n```")
 
     tests_dir = bundle_dir / "tests"
@@ -332,11 +345,24 @@ def run_blind_parity_judge(
     for name in ("test_outputs.py", "expected.json", "contract.json", "world_check.py", "grade.py"):
         tp = tests_dir / name
         if tp.is_file() and tp.stat().st_size <= 48_000:
-            # Never include `tests/grade.py` boilerplate if `expected.json` or `contract.json` already specifies checks,
-            # unless `grade.py` is custom and small.
             if name == "grade.py" and ((tests_dir / "expected.json").is_file() or (tests_dir / "contract.json").is_file()):
                 continue
             test_blobs.append(f"### tests/{name}\n```\n{tp.read_text(encoding='utf-8', errors='ignore')[:16000]}\n```")
+    if (tests_dir / "contract.json").is_file() and (tests_dir / "source").is_dir():
+        try:
+            con_j = json.loads((tests_dir / "contract.json").read_text(encoding="utf-8"))
+            seen_tfiles: set[str] = set()
+            for sel in con_j.get("test_paths") or []:
+                rel_tf = str(sel).split("::", 1)[0]
+                if rel_tf not in seen_tfiles and len(seen_tfiles) < 4:
+                    seen_tfiles.add(rel_tf)
+                    src_tf = tests_dir / "source" / rel_tf
+                    if src_tf.is_file():
+                        test_blobs.append(
+                            f"### tests/source/{rel_tf}\n```python\n{src_tf.read_text(encoding='utf-8', errors='ignore')[:8000]}\n```"
+                        )
+        except Exception:
+            pass
     for extra in sorted(tests_dir.glob("test_*.py")):
         if extra.name not in {"test_outputs.py", "test_driver.py", "test_results.py"} and len(test_blobs) < 6:
             test_blobs.append(f"### tests/{extra.name}\n```\n{extra.read_text(encoding='utf-8', errors='ignore')[:10000]}\n```")

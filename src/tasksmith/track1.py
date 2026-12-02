@@ -627,7 +627,8 @@ def _evolve_track1_with_head(
             _ensure_package_artifacts_and_submitted_files(child_dir, source_roots, trial_touched)
             _write_untouched_human_solution(child_dir, head_ws, trial_touched)
 
-            # Build partial-restore probe: restore full merged head EXCEPT keep `[sym]` (and already-accepted extras) ablated!
+            # Build single-symbol necessity probe: restore full merged head EXCEPT keep ONLY `[sym]` ablated
+            # so every accepted extra symbol is individually proved necessary to pass the graded tests!
             tmp_partial = child_dir / "probes" / "_partial_check.sh"
             tmp_partial.parent.mkdir(parents=True, exist_ok=True)
             p_lines = ["#!/bin/bash", "set -euo pipefail"]
@@ -635,13 +636,12 @@ def _evolve_track1_with_head(
                 p_par = Path(trel).parent.as_posix()
                 if p_par and p_par != ".":
                     p_lines.append(f"mkdir -p -- /workspace/{p_par}")
-                syms_here = [s for s in [*ablated_symbols, sym] if s.rel_path == trel]
-                if not syms_here:
+                if sym.rel_path != trel:
                     p_lines.append(f"cp /solution/reference/{trel} /workspace/{trel}")
                 else:
-                    head_with_extra_ablated = ablate_symbols_in_file((head_ws / trel).read_text(encoding="utf-8"), syms_here)
+                    head_with_sym_ablated = ablate_symbols_in_file((head_ws / trel).read_text(encoding="utf-8"), [sym])
                     eof_tag = f"EOF_TS_{ abs(hash(trel)) % 100000 }"
-                    p_lines.append(f"cat <<'{eof_tag}' > /workspace/{trel}\n{head_with_extra_ablated.rstrip()}\n{eof_tag}")
+                    p_lines.append(f"cat <<'{eof_tag}' > /workspace/{trel}\n{head_with_sym_ablated.rstrip()}\n{eof_tag}")
             partial_script_body = "\n".join(p_lines) + "\n"
             tmp_partial.write_text(partial_script_body, encoding="utf-8")
             tmp_partial.chmod(0o755)
