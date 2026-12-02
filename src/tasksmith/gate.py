@@ -1,0 +1,1035 @@
+"""5-Control Separate-Verifier Sandbox Gate + Cross-Family Blind Parity Judge (`tasksmith gate`).
+
+Enforces:
+  - Static Harbor hygiene: pinned `@sha256:` image, normalized workspace `mtime`s, scrubbed `.git`
+    objects, zero `/tests` or `/solution` leaks in `/workspace`, behavioral AST check, holdout screen,
+    and Information Partition Rule.
+  - Cross-family blind parity judge: independent model family inspects `instruction.md` + `/workspace/`
+    manifest + `tests/` *without* `solution/` to reject undocumented hidden literals (SETA Appendix A.3)
+    and trivial shortcuts (TMax weak-verifier bug).
+  - Separate-verifier execution controls:
+      1. `No-Op == 0`
+      2. `Oracle == 1` (`executed_tests >= 1`)
+      3. `Replay == 1` (`executed_tests >= 1`, second independent sandbox pair)
+      4. `Known-Wrong Probe == 0` (verified syntax-valid behavioral rejection)
+      5. `Valid-Alternative Probe == 1` (distinct implementation passes all tests)
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import tomllib
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Protocol
+
+from tasksmith.llm import (
+    DEFAULT_AUTHOR_MODEL,
+    DEFAULT_REVIEWER_FALLBACK,
+    DEFAULT_REVIEWER_MODEL,
+    RouterLLMClient,
+    TrajectoryLogger,
+    ensure_distinct_model_families,
+    extract_json_object,
+)
+from tasksmith.models import ControlTrialReceipt, GateReceipt, HoldoutScreenResult, ParityVerdict
+from tasksmith.partition import audit_information_partition
+from tasksmith.seed import HoldoutScreener, compute_bundle_sha256
+
+NORMALIZED_MTIME_EPOCH = 1767225600  # 2026-01-01T00:00:00Z
+NORMALIZED_MTIME_ISO = "2026-01-01T00:00:00Z"
+
+_PINNED_DIGEST_RE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
+_PINNED_FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+@sha256:[0-9a-f]{64})\b", re.I | re.M)
+_IMPORT_OR_SYNTAX_ERR_RE = re.compile(
+    r"(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError)"
+)
+
+_STDLIB_PYTEST_SHIM = '''"""Minimal stdlib pytest shim for offline sandbox containers lacking pytest."""
+from __future__ import annotations
+import importlib.util, itertools, math, re, sys, time, traceback, xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from pathlib import Path
+
+def fail(msg: str = "") -> None:
+    raise AssertionError(msg or "pytest.fail()")
+
+class _Approx:
+    def __init__(self, expected, rel=1e-6, abs=1e-12):
+        self.expected = expected
+        self.rel = 1e-6 if rel is None else rel
+        self.abs = 1e-12 if abs is None else abs
+    def __eq__(self, other) -> bool:
+        try:
+            a, e = float(other), float(self.expected)
+        except Exception:
+            return other == self.expected
+        return not math.isnan(a) and abs(a - e) <= max(self.abs, self.rel * abs(e))
+
+def approx(expected, rel=1e-6, abs=1e-12):
+    return _Approx(expected, rel=rel, abs=abs)
+
+@contextmanager
+def raises(expected_exc, match=None):
+    try:
+        yield
+    except expected_exc as exc:
+        if match and not re.search(match, str(exc)):
+            raise AssertionError(f"Regex {match!r} did not match {exc!r}") from exc
+        return
+    raise AssertionError(f"DID NOT RAISE {expected_exc}")
+
+class _Mark:
+    def parametrize(self, names, values):
+        arg_names = [n.strip() for n in names.split(",")] if isinstance(names, str) else list(names)
+        def dec(fn):
+            prev = list(getattr(fn, "_ts_params", []))
+            prev.append((arg_names, list(values)))
+            fn._ts_params = prev
+            return fn
+        return dec
+    def __getattr__(self, _):
+        return lambda fn: fn
+
+mark = _Mark()
+
+def _main(argv: list[str]) -> int:
+    junit = None
+    files = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--junitxml="):
+            junit = a.split("=", 1)[1]
+        elif a == "--junitxml" and i + 1 < len(argv):
+            junit = argv[i + 1]; i += 1
+        elif a in ("-p", "--tb", "-k", "--ctrf") and i + 1 < len(argv):
+            i += 1
+        elif not a.startswith("-"):
+            files.append(a)
+        i += 1
+    suite = ET.Element("testsuite", name="tasksmith_pytest")
+    tot = fails = 0
+    for f in files:
+        p = Path(f)
+        spec = importlib.util.spec_from_file_location(p.stem, str(p))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for name, obj in list(vars(mod).items()):
+            if name.startswith("test_") and callable(obj):
+                specs = getattr(obj, "_ts_params", None)
+                cases = [({}, name)] if not specs else [
+                    (
+                        dict(zip(specs[0][0], entry if isinstance(entry, tuple) and len(specs[0][0]) > 1 else (entry,))),
+                        f"{name}[{idx}]",
+                    )
+                    for idx, entry in enumerate(specs[0][1])
+                ]
+                for kw, label in cases:
+                    tot += 1
+                    tc = ET.SubElement(suite, "testcase", classname=p.stem, name=label)
+                    try:
+                        obj(**kw)
+                    except Exception as exc:
+                        fails += 1
+                        fl = ET.SubElement(tc, "failure", message=str(exc))
+                        fl.text = traceback.format_exc()
+                        print(f"FAILED {label}: {exc}")
+                        print(fl.text)
+    suite.set("tests", str(tot)); suite.set("failures", str(fails)); suite.set("errors", "0")
+    if junit:
+        Path(junit).parent.mkdir(parents=True, exist_ok=True)
+        ET.ElementTree(suite).write(junit, encoding="utf-8", xml_declaration=True)
+    print(f"=== {tot - fails} passed, {fails} failed ===")
+    return 0 if fails == 0 and tot > 0 else 1
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv[1:]))
+'''
+
+
+def scrub_git_and_normalize_mtimes(bundle_dir: Path) -> None:
+    """Scrub any `.git` directories/metadata and normalize all file mtimes in a Harbor bundle."""
+    for git_entry in list(bundle_dir.rglob(".git")):
+        if git_entry.is_dir() and not git_entry.is_symlink():
+            shutil.rmtree(git_entry)
+        elif git_entry.exists() or git_entry.is_symlink():
+            git_entry.unlink()
+
+    for sh in ("solution/solve.sh", "tests/test.sh", "probes/known_wrong.sh", "probes/valid_alternative.sh"):
+        sp = bundle_dir / sh
+        if sp.is_file():
+            sp.chmod(sp.stat().st_mode | 0o755)
+
+    for p in sorted(bundle_dir.rglob("*")):
+        if p.is_symlink():
+            continue
+        if "__pycache__" in p.parts:
+            if p.is_file():
+                p.unlink()
+            continue
+        try:
+            os.utime(p, (NORMALIZED_MTIME_EPOCH, NORMALIZED_MTIME_EPOCH))
+        except OSError:
+            pass
+
+
+def check_behavioral_pytest_ast(py_source: str) -> list[str]:
+    """Reject verifiers that inspect implementation source text via `inspect.getsource` or `__file__`."""
+    try:
+        tree = ast.parse(py_source)
+    except SyntaxError as exc:
+        return [f"SyntaxError in tests/test_outputs.py line {exc.lineno}: {exc.msg}"]
+
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if attr in {"getsource", "getsourcelines"}:
+                issues.append(f"Verifier calls forbidden `{attr}` source inspection at line {node.lineno}")
+    return issues
+
+
+def resolve_bundle_workspace_dir(bundle_dir: Path) -> Path:
+    """Locate the starter workspace directory inside `environment/`."""
+    if (bundle_dir / "environment" / "workspace").is_dir():
+        return bundle_dir / "environment" / "workspace"
+    if (bundle_dir / "environment" / "source").is_dir() and (bundle_dir / "environment" / "Dockerfile").is_file():
+        return bundle_dir / "environment" / "source"
+    return bundle_dir / "environment"
+
+
+def resolve_pinned_image(bundle_dir: Path) -> str | None:
+    toml_path = bundle_dir / "task.toml"
+    if toml_path.is_file():
+        td = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        img = (td.get("environment") or {}).get("docker_image")
+        if img:
+            return str(img).strip()
+    df = bundle_dir / "environment" / "Dockerfile"
+    if df.is_file():
+        m = _PINNED_FROM_RE.search(df.read_text(encoding="utf-8"))
+        if m:
+            return m.group(1)
+    return None
+
+
+def run_static_hygiene_checks(
+    bundle_dir: Path,
+    *,
+    screener: HoldoutScreener | None = None,
+    min_instruction_words: int = 80,
+    max_instruction_words: int = 180,
+) -> tuple[list[str], HoldoutScreenResult, Any, str | None]:
+    """Run static layout, pinned digest, mtime/git hygiene, holdout, and Information Partition checks."""
+    issues: list[str] = []
+    for req in ("task.toml", "instruction.md", "solution/solve.sh", "tests/test.sh"):
+        if not (bundle_dir / req).is_file():
+            issues.append(f"Missing required file: {req}")
+
+    for exec_rel in ("solution/solve.sh", "tests/test.sh"):
+        p = bundle_dir / exec_rel
+        if p.is_file() and not os.access(p, os.X_OK):
+            issues.append(f"Script is not executable: {exec_rel}")
+
+    pinned = resolve_pinned_image(bundle_dir)
+    if not pinned or not _PINNED_DIGEST_RE.match(pinned):
+        issues.append(f"Bundle lacks sha256-pinned container image (got {pinned!r})")
+
+    # Scrubbed .git check
+    git_leaks = [p.relative_to(bundle_dir).as_posix() for p in bundle_dir.rglob(".git")]
+    if git_leaks:
+        issues.append(f"Unscrubbed .git objects present: {git_leaks}")
+
+    ws_dir = resolve_bundle_workspace_dir(bundle_dir)
+    if not ws_dir.is_dir():
+        issues.append("Missing starter workspace directory under environment/")
+    else:
+        leaked = [
+            p.relative_to(ws_dir).as_posix()
+            for p in ws_dir.rglob("*")
+            if p.is_file() and p.name in {"solve.sh", "test_outputs.py", "expected.json", "contract.json"}
+        ]
+        if leaked:
+            issues.append(f"Starter workspace leaks verifier/oracle files: {leaked}")
+        unnormalized = [
+            p.relative_to(ws_dir).as_posix()
+            for p in ws_dir.rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts and int(p.stat().st_mtime) != NORMALIZED_MTIME_EPOCH
+        ]
+        if unnormalized:
+            issues.append(f"Workspace file mtimes are not normalized to {NORMALIZED_MTIME_ISO}: {unnormalized[:5]}")
+
+    test_py = bundle_dir / "tests" / "test_outputs.py"
+    if test_py.is_file():
+        issues.extend(check_behavioral_pytest_ast(test_py.read_text(encoding="utf-8", errors="ignore")))
+
+    holdout_res = (
+        screener.screen_bundle(bundle_dir)
+        if screener is not None
+        else HoldoutScreenResult(subject_id=bundle_dir.name, passed=True, checked_manifests=0)
+    )
+    if not holdout_res.passed:
+        issues.append(f"Holdout overlap detected: {holdout_res.violations}")
+
+    inst_text = (bundle_dir / "instruction.md").read_text(encoding="utf-8") if (bundle_dir / "instruction.md").is_file() else ""
+    part_report = audit_information_partition(
+        inst_text,
+        ws_dir,
+        bundle_dir / "tests",
+        min_words=min_instruction_words,
+        max_words=max_instruction_words,
+    )
+    if not part_report.passed:
+        issues.extend(part_report.issues)
+
+    return issues, holdout_res, part_report, pinned
+
+
+def run_blind_parity_judge(
+    bundle_dir: Path,
+    *,
+    llm_client: RouterLLMClient,
+    author_model: str = DEFAULT_AUTHOR_MODEL,
+    reviewer_model: str = DEFAULT_REVIEWER_MODEL,
+    fallback_reviewer_model: str | None = DEFAULT_REVIEWER_FALLBACK,
+    trajectory: TrajectoryLogger | None = None,
+) -> ParityVerdict:
+    """Cross-family blind reviewer: inspects `instruction.md` + `/workspace/` manifest + `tests/` ONLY (no `solution/`)."""
+    ensure_distinct_model_families(author_model, reviewer_model)
+    if fallback_reviewer_model:
+        ensure_distinct_model_families(author_model, fallback_reviewer_model)
+
+    instruction = (bundle_dir / "instruction.md").read_text(encoding="utf-8")
+    ws_dir = resolve_bundle_workspace_dir(bundle_dir)
+    ws_manifest: list[str] = []
+    ws_snippets: list[str] = []
+    if ws_dir.is_dir():
+        for p in sorted(ws_dir.rglob("*")):
+            if not p.is_file() or "__pycache__" in p.parts or p.name == "Dockerfile" or p.suffix == ".pyc":
+                continue
+            rel = p.relative_to(ws_dir).as_posix()
+            ws_manifest.append(f"{rel} ({p.stat().st_size} bytes)")
+            if len(ws_snippets) < 12 and p.stat().st_size <= 8000 and p.suffix in {".py", ".json", ".yaml", ".toml", ".sh", ".sql", ".csv", ".txt", ".log", ".md"}:
+                snippet = p.read_text(encoding="utf-8", errors="ignore")[:1800]
+                ws_snippets.append(f"### /workspace/{rel}\n```\n{snippet}\n```")
+
+    tests_dir = bundle_dir / "tests"
+    test_blobs: list[str] = []
+    for name in ("test_outputs.py", "expected.json", "contract.json", "world_check.py", "grade.py"):
+        tp = tests_dir / name
+        if tp.is_file() and tp.stat().st_size <= 48_000:
+            # Never include `tests/grade.py` boilerplate if `expected.json` or `contract.json` already specifies checks,
+            # unless `grade.py` is custom and small.
+            if name == "grade.py" and ((tests_dir / "expected.json").is_file() or (tests_dir / "contract.json").is_file()):
+                continue
+            test_blobs.append(f"### tests/{name}\n```\n{tp.read_text(encoding='utf-8', errors='ignore')[:16000]}\n```")
+    for extra in sorted(tests_dir.glob("test_*.py")):
+        if extra.name not in {"test_outputs.py", "test_driver.py", "test_results.py"} and len(test_blobs) < 6:
+            test_blobs.append(f"### tests/{extra.name}\n```\n{extra.read_text(encoding='utf-8', errors='ignore')[:10000]}\n```")
+
+    system_prompt = (
+        "You are an independent, blind cross-family specification-to-verifier auditor for Harbor RL agent environments.\n"
+        "CRITICAL BLINDNESS RULE: You are deliberately NOT given `solution/`. You see ONLY what the solving agent can "
+        "discover (`instruction.md` + `/workspace/` manifest & starter snippets) and what the hidden verifier grades (`tests/`).\n\n"
+        "Audit strictly for three defect classes:\n"
+        "1. `fn_issues` (SETA Appendix A.3 undocumented-literal / hidden-requirement bug): Does `tests/` assert ANY "
+        "filename, JSON key, CLI flag, rounding/tie-break rule, error string, return schema, or edge-case behavior "
+        "that is NOT determined by `instruction.md` UNION `/workspace/`?\n"
+        "2. `fp_issues` (TMax weak-verifier / shortcut bug): Could a trivial stub, hardcoded constant, empty output, "
+        "or partial fix that ignores the coupled workflow pass `tests/`?\n"
+        "3. `brittle_assertions`: Does `tests/` inspect private helper names or implementation source strings rather "
+        "than observable behavior?\n\n"
+        "Respond with ONLY a single JSON object:\n"
+        '{"verdict": "PASS" or "FAIL", "fn_issues": [str, ...], "fp_issues": [str, ...], '
+        '"brittle_assertions": [str, ...], "summary": str}\n'
+        "Return `PASS` only when `fn_issues`, `fp_issues`, and `brittle_assertions` are all empty. "
+        "Do NOT fail because `instruction.md` is concise if the needed details are present in `/workspace/`!"
+    )
+    user_prompt = (
+        f"Task ID: {bundle_dir.name}\n\n"
+        f"## instruction.md\n```markdown\n{instruction[:12000]}\n```\n\n"
+        f"## /workspace/ File Manifest ({len(ws_manifest)} files)\n"
+        + "\n".join(f"- {m}" for m in ws_manifest[:120])
+        + ("\n\n## /workspace/ Starter File Previews\n" + "\n\n".join(ws_snippets) if ws_snippets else "")
+        + "\n\n## Hidden Verifier (`tests/`)\n"
+        + "\n\n".join(test_blobs)
+    )
+
+    models_to_try = [reviewer_model] + ([fallback_reviewer_model] if fallback_reviewer_model else [])
+    last_err: Exception | None = None
+    for rev_model in models_to_try:
+        try:
+            resp = llm_client.complete(
+                model=rev_model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                max_tokens=4096,
+                temperature=0.0,
+                timeout=150.0,
+                extra_body={"reasoning_effort": "low"},
+                trajectory=trajectory,
+                stage_label="blind_parity_judge",
+            )
+            parsed = extract_json_object(resp["content"])
+            verdict_raw = str(parsed.get("verdict", "FAIL")).upper().strip()
+            fn_issues = [str(x) for x in (parsed.get("fn_issues") or []) if str(x).strip()]
+            fp_issues = [str(x) for x in (parsed.get("fp_issues") or []) if str(x).strip()]
+            brittle = [str(x) for x in (parsed.get("brittle_assertions") or []) if str(x).strip()]
+            passed = verdict_raw == "PASS" and not fn_issues and not fp_issues and not brittle
+            return ParityVerdict(
+                passed=passed,
+                verdict="PASS" if passed else "FAIL",
+                author_model=author_model,
+                reviewer_model=rev_model,
+                distinct_family_verified=True,
+                fn_issues=fn_issues,
+                fp_issues=fp_issues,
+                brittle_assertions=brittle,
+                summary=str(parsed.get("summary") or ""),
+                elapsed_sec=float(resp.get("elapsed_sec") or 0.0),
+            )
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    return ParityVerdict(
+        passed=False,
+        verdict="ERROR",
+        author_model=author_model,
+        reviewer_model=reviewer_model,
+        distinct_family_verified=True,
+        summary=f"Blind parity judge request failed: {last_err}",
+    )
+
+
+class SandboxBackend(Protocol):
+    """Execution backend for running separate-verifier 5-control checks."""
+
+    def run_separate_verifier_trial(
+        self,
+        bundle_dir: Path,
+        *,
+        control_name: str,
+        agent_script_path: Path | None,
+        expected_reward: int,
+    ) -> ControlTrialReceipt: ...
+
+
+def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_json: str, stdout: str) -> tuple[int, int, bool]:
+    """Extract `(executed_tests, failed_tests, behavioral_failure_verified)` from verifier artifacts."""
+    if junit_xml.strip():
+        try:
+            root = ET.fromstring(junit_xml)
+            suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+            tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+            failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+            errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+            has_behavioral = False
+            for tc in root.iter("testcase"):
+                fl = tc.find("failure")
+                if fl is not None:
+                    txt = f"{fl.attrib.get('type', '')} {fl.attrib.get('message', '')} {fl.text or ''}"
+                    if not _IMPORT_OR_SYNTAX_ERR_RE.search(txt):
+                        has_behavioral = True
+            return tests, failures + errors, (has_behavioral if (failures + errors) > 0 else True)
+        except ET.ParseError:
+            pass
+
+    if details_json.strip():
+        try:
+            d = json.loads(details_json)
+            tot = int(d.get("total", 0))
+            passed = int(d.get("passed", 0))
+            return tot, max(0, tot - passed), True
+        except Exception:
+            pass
+
+    if result_json.strip():
+        try:
+            r = json.loads(result_json)
+            statuses = r.get("statuses") or {}
+            if statuses:
+                tot = len(statuses)
+                fails = sum(1 for v in statuses.values() if v != "PASSED")
+                return tot, fails, True
+        except Exception:
+            pass
+
+    m_pass = re.search(r"(\d+)\s+passed", stdout)
+    m_fail = re.search(r"(\d+)\s+failed", stdout)
+    p_cnt = int(m_pass.group(1)) if m_pass else 0
+    f_cnt = int(m_fail.group(1)) if m_fail else 0
+    beh_ok = not bool(_IMPORT_OR_SYNTAX_ERR_RE.search(stdout)) if f_cnt == 0 else True
+    return p_cnt + f_cnt, f_cnt, beh_ok
+
+
+class LocalSubprocessBackend:
+    """Fast separate-directory local subprocess backend for synthetic/public unit testing."""
+
+    def __init__(self, python_executable: str | None = None) -> None:
+        self.python_executable = python_executable
+
+    def run_separate_verifier_trial(
+        self,
+        bundle_dir: Path,
+        *,
+        control_name: str,
+        agent_script_path: Path | None,
+        expected_reward: int,
+    ) -> ControlTrialReceipt:
+        t0 = time.perf_counter()
+        ws_src = resolve_bundle_workspace_dir(bundle_dir)
+        with tempfile.TemporaryDirectory(prefix=f"ts-agent-{control_name}-") as agent_root_s, tempfile.TemporaryDirectory(
+            prefix=f"ts-ver-{control_name}-"
+        ) as ver_root_s:
+            agent_ws = Path(agent_root_s) / "workspace"
+            ver_ws = Path(ver_root_s) / "workspace"
+            ver_tests = Path(ver_root_s) / "tests"
+            ver_logs = Path(ver_root_s) / "logs" / "verifier"
+            agent_ws.mkdir(parents=True)
+            ver_logs.mkdir(parents=True)
+
+            if ws_src.is_dir():
+                for item in ws_src.iterdir():
+                    if item.name == "Dockerfile":
+                        continue
+                    dest = agent_ws / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, dest)
+                    else:
+                        shutil.copy2(item, dest)
+
+            env_base = {
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": str(agent_ws),
+                "WORKSPACE": str(agent_ws),
+            }
+            if self.python_executable:
+                env_base["PATH"] = f"{Path(self.python_executable).parent}:{env_base.get('PATH', '')}"
+
+            if agent_script_path is not None and agent_script_path.is_file():
+                sol_copy = Path(agent_root_s) / "solution"
+                if (bundle_dir / "solution").is_dir():
+                    shutil.copytree(bundle_dir / "solution", sol_copy)
+                script_text = agent_script_path.read_text(encoding="utf-8")
+                rewritten = (
+                    script_text.replace("/workspace", str(agent_ws))
+                    .replace("/solution", str(sol_copy))
+                )
+                local_script = Path(agent_root_s) / "_run_agent.sh"
+                local_script.write_text(rewritten, encoding="utf-8")
+                proc_a = subprocess.run(
+                    ["bash", str(local_script)],
+                    cwd=str(agent_ws),
+                    env=env_base,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if proc_a.returncode != 0:
+                    return ControlTrialReceipt(
+                        control_name=control_name,  # type: ignore[arg-type]
+                        expected_reward=expected_reward,
+                        actual_reward=0,
+                        passed=(expected_reward == 0),
+                        separate_verifier=True,
+                        behavioral_failure_verified=False,
+                        wall_sec=round(time.perf_counter() - t0, 4),
+                        diagnostic=f"Agent script rc={proc_a.returncode}: {proc_a.stderr[-400:]}",
+                    )
+
+            # Separate verifier stage: copy ONLY /workspace from agent -> fresh verifier dir (no /solution!)
+            shutil.copytree(agent_ws, ver_ws)
+            shutil.copytree(bundle_dir / "tests", ver_tests)
+            for tf in ver_tests.rglob("*"):
+                if tf.is_file() and tf.suffix in {".py", ".sh", ".json"}:
+                    txt = tf.read_text(encoding="utf-8", errors="ignore")
+                    patched = (
+                        txt.replace("/workspace", str(ver_ws))
+                        .replace("/tests", str(ver_tests))
+                        .replace("/logs/verifier", str(ver_logs))
+                    )
+                    tf.write_text(patched, encoding="utf-8")
+
+            env_ver = {
+                **env_base,
+                "PYTHONPATH": f"{ver_ws}:{ver_tests}",
+                "WORKSPACE": str(ver_ws),
+            }
+            proc_v = subprocess.run(
+                ["bash", str(ver_tests / "test.sh")],
+                cwd=str(ver_ws),
+                env=env_ver,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            rew_file = ver_logs / "reward.txt"
+            raw_rew = rew_file.read_text(encoding="utf-8").strip() if rew_file.is_file() else ""
+            actual = int(raw_rew) if raw_rew in {"0", "1"} else None
+            junit_txt = (ver_logs / "junit.xml").read_text(encoding="utf-8") if (ver_logs / "junit.xml").is_file() else ""
+            det_txt = (ver_logs / "details.json").read_text(encoding="utf-8") if (ver_logs / "details.json").is_file() else ""
+            res_txt = (ver_logs / "result.json").read_text(encoding="utf-8") if (ver_logs / "result.json").is_file() else ""
+            exec_n, fail_n, beh_ok = _parse_executed_and_failed_tests(
+                junit_txt, det_txt, res_txt, (proc_v.stdout or "") + "\n" + (proc_v.stderr or "")
+            )
+            passed = (
+                actual == expected_reward
+                and exec_n >= 1
+                and (beh_ok if control_name == "known_wrong_probe" else True)
+            )
+            return ControlTrialReceipt(
+                control_name=control_name,  # type: ignore[arg-type]
+                expected_reward=expected_reward,
+                actual_reward=actual,
+                passed=passed,
+                separate_verifier=True,
+                executed_tests=exec_n,
+                failed_tests=fail_n,
+                behavioral_failure_verified=beh_ok,
+                wall_sec=round(time.perf_counter() - t0, 4),
+                diagnostic=((proc_v.stdout or "")[-600:] + "\n" + (proc_v.stderr or "")[-400:]).strip(),
+            )
+
+
+def _pack_tar_gz(directory: Path, *, exclude_names: set[str] | None = None) -> bytes:
+    skip = exclude_names or set()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for path in sorted(directory.rglob("*")):
+            if "__pycache__" in path.parts or path.suffix == ".pyc" or ".git" in path.parts:
+                continue
+            rel = path.relative_to(directory).as_posix()
+            if rel in skip:
+                continue
+            tar.add(path, arcname=rel)
+    return buf.getvalue()
+
+
+class HFSandboxBackend:
+    """Live two-container separate-verifier HF Sandbox backend with polite concurrency & `finally` cleanup."""
+
+    def __init__(
+        self,
+        *,
+        sandbox_token: str,
+        namespace: str | None = None,
+        flavor: str = "cpu-basic",
+        max_concurrent_sandboxes: int = 3,
+        label_prefix: str = "tasksmith_gate",
+    ) -> None:
+        self._token = sandbox_token
+        self.namespace = namespace or os.environ.get("HF_NAMESPACE") or None
+        self.flavor = flavor
+        self.semaphore = threading.Semaphore(max(1, max_concurrent_sandboxes))
+        self.label_prefix = label_prefix
+
+    def _create_sandbox_with_retry(self, image: str, network_policy: Any, label: str) -> Any:
+        from huggingface_hub import Sandbox
+
+        last_exc: Exception | None = None
+        for attempt in range(1, 6):
+            try:
+                kwargs_sbx: dict[str, Any] = {
+                    "image": image,
+                    "flavor": self.flavor,
+                    "network": network_policy,
+                    "idle_timeout": 300,
+                    "env": {
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONUNBUFFERED": "1",
+                        "PYTHONPATH": "/workspace",
+                    },
+                    "labels": {self.label_prefix: label[:60]},
+                    "token": self._token,
+                }
+                if self.namespace:
+                    kwargs_sbx["namespace"] = self.namespace
+                return Sandbox.create(**kwargs_sbx)
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                if any(code in msg for code in ("503", "429", "502", "504", "capacity", "timeout")) and attempt < 5:
+                    time.sleep(min(4.0 * attempt, 20.0))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    @staticmethod
+    def _delete_sandbox_safely(sbx: Any) -> None:
+        if sbx is None:
+            return
+        for attempt in range(4):
+            try:
+                if hasattr(sbx, "delete"):
+                    sbx.delete()
+                else:
+                    sbx.kill()
+                return
+            except Exception:
+                if attempt < 3:
+                    time.sleep(1.5)
+
+    @staticmethod
+    def _upload_b64_tar(sbx: Any, raw_tar: bytes, target_dir: str) -> None:
+        b64 = base64.b64encode(raw_tar).decode("ascii")
+        res = sbx.run(
+            f"mkdir -p {shlex.quote(target_dir)} && base64 -d | tar --no-same-owner -xzf - -C {shlex.quote(target_dir)}",
+            shell=True,
+            stdin=b64,
+            check=False,
+            timeout=90.0,
+        )
+        if res.exit_code != 0:
+            raise RuntimeError(f"Tar extract into {target_dir} failed: {res.stderr}")
+
+    @staticmethod
+    def _write_remote_file(sbx: Any, remote_path: str, text: str, mode: str = "755") -> None:
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        res = sbx.run(
+            f"mkdir -p $(dirname {shlex.quote(remote_path)}) && base64 -d > {shlex.quote(remote_path)} && chmod {mode} {shlex.quote(remote_path)}",
+            shell=True,
+            stdin=b64,
+            check=False,
+            timeout=30.0,
+        )
+        if res.exit_code != 0:
+            raise RuntimeError(f"Writing {remote_path} failed: {res.stderr}")
+
+    def _stage_workspace(self, sbx: Any, bundle_dir: Path, toml_data: dict[str, Any]) -> tuple[bool, bool]:
+        ws_dir = resolve_bundle_workspace_dir(bundle_dir)
+        if ws_dir.is_dir():
+            tar_bytes = _pack_tar_gz(ws_dir, exclude_names={"Dockerfile"})
+            self._upload_b64_tar(sbx, tar_bytes, "/workspace")
+
+        cli_ep = ((toml_data.get("environment") or {}).get("cli_entrypoint") or "").strip()
+        cmds = [
+            "rm -rf /workspace/.git",
+            f"find /workspace -exec touch -d '{NORMALIZED_MTIME_ISO}' {{}} +",
+            "find /workspace -maxdepth 2 -name '*.sh' -exec chmod +x {} +",
+        ]
+        if cli_ep:
+            cmds.append(
+                f"printf '#!/bin/sh\\nexport PYTHONPATH=/workspace\\nexec python3 -m {shlex.quote(cli_ep)} \"$@\"\\n' "
+                f"> /usr/local/bin/{shlex.quote(cli_ep)} && chmod +x /usr/local/bin/{shlex.quote(cli_ep)}"
+            )
+        sbx.run(" && ".join(cmds), shell=True, check=False, timeout=45.0)
+        chk = sbx.run(
+            "test ! -e /workspace/.git && test ! -e /tests && test ! -e /solution",
+            shell=True,
+            check=False,
+            timeout=15.0,
+        )
+        clean_ok = chk.exit_code == 0
+        return clean_ok, clean_ok
+
+    def run_separate_verifier_trial(
+        self,
+        bundle_dir: Path,
+        *,
+        control_name: str,
+        agent_script_path: Path | None,
+        expected_reward: int,
+    ) -> ControlTrialReceipt:
+        t0 = time.perf_counter()
+        image = resolve_pinned_image(bundle_dir)
+        if not image:
+            raise ValueError(f"No pinned image in {bundle_dir}")
+        toml_data = tomllib.loads((bundle_dir / "task.toml").read_text(encoding="utf-8"))
+        net_mode = str((toml_data.get("verifier") or {}).get("network_mode") or "none")
+        network_policy: Any = {"allow": ["127.0.0.1"]} if net_mode == "loopback" else "none"
+
+        artifacts_cfg = toml_data.get("artifacts") or [{"source": "/workspace"}]
+        artifact_sources = [str(a.get("source") or "/workspace") for a in artifacts_cfg if isinstance(a, dict)]
+
+        agent_sbx_id: str | None = None
+        ver_sbx_id: str | None = None
+        collected_tars: list[tuple[str, bytes]] = []
+        mtimes_ok = True
+        git_ok = True
+
+        # Phase A: Agent Sandbox (skipped only for pure No-Op where agent performs zero mutations)
+        if agent_script_path is not None and agent_script_path.is_file():
+            with self.semaphore:
+                sbx_a = None
+                try:
+                    sbx_a = self._create_sandbox_with_retry(
+                        image, network_policy, f"{bundle_dir.name[:22]}-{control_name}-agent"
+                    )
+                    agent_sbx_id = getattr(sbx_a, "id", getattr(sbx_a, "host_id", None))
+                    mtimes_ok, git_ok = self._stage_workspace(sbx_a, bundle_dir, toml_data)
+
+                    if (bundle_dir / "solution").is_dir():
+                        self._upload_b64_tar(sbx_a, _pack_tar_gz(bundle_dir / "solution"), "/solution")
+                    self._write_remote_file(
+                        sbx_a, "/tmp/_tasksmith_agent_step.sh", agent_script_path.read_text(encoding="utf-8")
+                    )
+                    exec_a = sbx_a.run(
+                        "bash /tmp/_tasksmith_agent_step.sh",
+                        shell=True,
+                        cwd="/workspace",
+                        check=False,
+                        timeout=180.0,
+                    )
+                    sbx_a.run("rm -rf /solution /tmp/_tasksmith_agent_step.sh", shell=True, check=False, timeout=20.0)
+                    if exec_a.exit_code != 0:
+                        return ControlTrialReceipt(
+                            control_name=control_name,  # type: ignore[arg-type]
+                            expected_reward=expected_reward,
+                            actual_reward=0,
+                            passed=(expected_reward == 0 and control_name != "known_wrong_probe"),
+                            separate_verifier=True,
+                            behavioral_failure_verified=False,
+                            agent_sandbox_id=agent_sbx_id,
+                            wall_sec=round(time.perf_counter() - t0, 4),
+                            diagnostic=f"Agent phase rc={exec_a.exit_code}: {(exec_a.stdout or '')[-400:]}\n{(exec_a.stderr or '')[-400:]}",
+                        )
+
+                    for src_path in artifact_sources:
+                        pack_res = sbx_a.run(
+                            f"test -e {shlex.quote(src_path)} && tar -C {shlex.quote(src_path)} "
+                            f"--exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='.git' "
+                            f"-czf - . | base64 -w 0",
+                            shell=True,
+                            check=False,
+                            timeout=60.0,
+                        )
+                        if pack_res.exit_code == 0 and (pack_res.stdout or "").strip():
+                            collected_tars.append((src_path, base64.b64decode(pack_res.stdout.strip())))
+                finally:
+                    self._delete_sandbox_safely(sbx_a)
+
+        # Phase B: Fresh Separate Verifier Sandbox (never sees /solution!)
+        with self.semaphore:
+            sbx_v = None
+            try:
+                sbx_v = self._create_sandbox_with_retry(
+                    image, network_policy, f"{bundle_dir.name[:22]}-{control_name}-ver"
+                )
+                ver_sbx_id = getattr(sbx_v, "id", getattr(sbx_v, "host_id", None))
+                v_mtimes_ok, v_git_ok = self._stage_workspace(sbx_v, bundle_dir, toml_data)
+                mtimes_ok = mtimes_ok and v_mtimes_ok
+                git_ok = git_ok and v_git_ok
+
+                for src_path, raw_bytes in collected_tars:
+                    sbx_v.run(f"rm -rf {shlex.quote(src_path)} && mkdir -p {shlex.quote(src_path)}", shell=True, check=False, timeout=20.0)
+                    self._upload_b64_tar(sbx_v, raw_bytes, src_path)
+
+                # Ensure pytest exists or install stdlib shim if needed
+                has_pytest = sbx_v.run("python3 -I -c 'import pytest'", shell=True, check=False, timeout=15.0)
+                if has_pytest.exit_code != 0:
+                    sp = sbx_v.run(
+                        "python3 -I -c 'import os, sys; ps=[p for p in sys.path if p.endswith((\"site-packages\",\"dist-packages\")) and os.path.isdir(p)]; print(ps[0] if ps else \"/workspace\")'",
+                        shell=True,
+                        check=False,
+                        timeout=15.0,
+                    )
+                    target_sp = (sp.stdout or "/workspace").strip().splitlines()[-1]
+                    self._write_remote_file(sbx_v, f"{target_sp}/pytest.py", _STDLIB_PYTEST_SHIM, mode="644")
+
+                self._upload_b64_tar(sbx_v, _pack_tar_gz(bundle_dir / "tests"), "/tests")
+                sbx_v.run("chmod +x /tests/test.sh && mkdir -p /logs/verifier", shell=True, check=False, timeout=15.0)
+
+                ver_exec = sbx_v.run("bash /tests/test.sh", shell=True, cwd="/workspace", check=False, timeout=180.0)
+                rew_res = sbx_v.run("cat /logs/verifier/reward.txt", shell=True, check=False, timeout=15.0)
+                raw_rew = (rew_res.stdout or "").strip() if rew_res.exit_code == 0 else ""
+                actual = int(raw_rew) if raw_rew in {"0", "1"} else None
+
+                artifacts_out = sbx_v.run(
+                    "python3 -c 'import json, pathlib; d={}; "
+                    "[d.__setitem__(n, pathlib.Path(\"/logs/verifier/\"+n).read_text(errors=\"ignore\")[:32000]) "
+                    "for n in (\"junit.xml\",\"results.xml\",\"details.json\",\"result.json\",\"stdout.txt\",\"stderr.txt\") "
+                    "if pathlib.Path(\"/logs/verifier/\"+n).is_file()]; print(json.dumps(d))'",
+                    shell=True,
+                    check=False,
+                    timeout=20.0,
+                )
+                art_map: dict[str, str] = {}
+                if artifacts_out.exit_code == 0 and (artifacts_out.stdout or "").strip():
+                    try:
+                        art_map = json.loads(artifacts_out.stdout.strip().splitlines()[-1])
+                    except Exception:
+                        art_map = {}
+
+                combined_out = (
+                    (ver_exec.stdout or "")
+                    + "\n"
+                    + art_map.get("stdout.txt", "")
+                    + "\n"
+                    + (ver_exec.stderr or "")
+                    + "\n"
+                    + art_map.get("stderr.txt", "")
+                )
+                exec_n, fail_n, beh_ok = _parse_executed_and_failed_tests(
+                    art_map.get("junit.xml") or art_map.get("results.xml", ""),
+                    art_map.get("details.json", ""),
+                    art_map.get("result.json", ""),
+                    combined_out,
+                )
+
+                passed = (
+                    actual == expected_reward
+                    and exec_n >= 1
+                    and mtimes_ok
+                    and git_ok
+                    and (beh_ok if control_name == "known_wrong_probe" else True)
+                )
+                return ControlTrialReceipt(
+                    control_name=control_name,  # type: ignore[arg-type]
+                    expected_reward=expected_reward,
+                    actual_reward=actual,
+                    passed=passed,
+                    separate_verifier=True,
+                    executed_tests=exec_n,
+                    failed_tests=fail_n,
+                    behavioral_failure_verified=beh_ok,
+                    mtimes_normalized=mtimes_ok,
+                    git_objects_scrubbed=git_ok,
+                    egress_blocked=True,
+                    agent_sandbox_id=agent_sbx_id,
+                    verifier_sandbox_id=ver_sbx_id,
+                    wall_sec=round(time.perf_counter() - t0, 4),
+                    diagnostic=combined_out[-1800:].strip(),
+                )
+            finally:
+                self._delete_sandbox_safely(sbx_v)
+
+
+def run_five_control_gate(
+    bundle_dir: Path,
+    *,
+    sandbox_backend: SandboxBackend,
+    llm_client: RouterLLMClient | None = None,
+    author_model: str = DEFAULT_AUTHOR_MODEL,
+    reviewer_model: str = DEFAULT_REVIEWER_MODEL,
+    fallback_reviewer_model: str | None = DEFAULT_REVIEWER_FALLBACK,
+    screener: HoldoutScreener | None = None,
+    min_instruction_words: int = 80,
+    max_instruction_words: int = 180,
+    trajectory: TrajectoryLogger | None = None,
+) -> GateReceipt:
+    """Run static hygiene, blind cross-family parity judge, and all 5 separate-verifier controls."""
+    bundle_dir = bundle_dir.resolve()
+    static_issues, holdout_res, part_report, pinned_img = run_static_hygiene_checks(
+        bundle_dir,
+        screener=screener,
+        min_instruction_words=min_instruction_words,
+        max_instruction_words=max_instruction_words,
+    )
+
+    known_wrong_sh = bundle_dir / "probes" / "known_wrong.sh"
+    valid_alt_sh = bundle_dir / "probes" / "valid_alternative.sh"
+    if not known_wrong_sh.is_file():
+        static_issues.append("Missing required behavioral counterexample probe: probes/known_wrong.sh")
+    if not valid_alt_sh.is_file():
+        static_issues.append("Missing required alternative-implementation probe: probes/valid_alternative.sh")
+
+    bundle_sha = compute_bundle_sha256(bundle_dir)
+    if static_issues:
+        return GateReceipt(
+            task_id=bundle_dir.name,
+            bundle_sha256=bundle_sha,
+            docker_image=pinned_img,
+            all_controls_passed=False,
+            failure_stage="static_hygiene_or_partition",
+            failure_reason="; ".join(static_issues),
+            static_issues=static_issues,
+            holdout_screen=holdout_res,
+            partition_report=part_report,
+        )
+
+    parity: ParityVerdict | None = None
+    if llm_client is not None:
+        parity = run_blind_parity_judge(
+            bundle_dir,
+            llm_client=llm_client,
+            author_model=author_model,
+            reviewer_model=reviewer_model,
+            fallback_reviewer_model=fallback_reviewer_model,
+            trajectory=trajectory,
+        )
+        if not parity.passed:
+            return GateReceipt(
+                task_id=bundle_dir.name,
+                bundle_sha256=bundle_sha,
+                docker_image=pinned_img,
+                all_controls_passed=False,
+                failure_stage="blind_parity_judge",
+                failure_reason=json.dumps(
+                    {
+                        "fn_issues": parity.fn_issues,
+                        "fp_issues": parity.fp_issues,
+                        "brittle_assertions": parity.brittle_assertions,
+                        "summary": parity.summary,
+                    }
+                ),
+                holdout_screen=holdout_res,
+                partition_report=part_report,
+                parity_verdict=parity,
+            )
+
+    control_specs: list[tuple[str, Path | None, int]] = [
+        ("noop", None, 0),
+        ("oracle", bundle_dir / "solution" / "solve.sh", 1),
+        ("replay", bundle_dir / "solution" / "solve.sh", 1),
+        ("known_wrong_probe", known_wrong_sh, 0),
+        ("valid_alt_probe", valid_alt_sh, 1),
+    ]
+
+    controls: dict[str, ControlTrialReceipt] = {}
+    for ctrl_name, script_p, exp_rew in control_specs:
+        receipt = sandbox_backend.run_separate_verifier_trial(
+            bundle_dir,
+            control_name=ctrl_name,
+            agent_script_path=script_p,
+            expected_reward=exp_rew,
+        )
+        controls[ctrl_name] = receipt
+        if trajectory is not None:
+            trajectory.log("sandbox_control", receipt.model_dump())
+        if not receipt.passed:
+            return GateReceipt(
+                task_id=bundle_dir.name,
+                bundle_sha256=bundle_sha,
+                docker_image=pinned_img,
+                all_controls_passed=False,
+                failure_stage=f"ctrl_{ctrl_name}",
+                failure_reason=(
+                    f"{ctrl_name} expected reward={exp_rew}, got actual_reward={receipt.actual_reward}, "
+                    f"executed_tests={receipt.executed_tests}, behavioral_ok={receipt.behavioral_failure_verified}\n"
+                    f"{receipt.diagnostic[:1000]}"
+                ),
+                holdout_screen=holdout_res,
+                partition_report=part_report,
+                parity_verdict=parity,
+                controls=controls,
+            )
+
+    return GateReceipt(
+        task_id=bundle_dir.name,
+        bundle_sha256=bundle_sha,
+        docker_image=pinned_img,
+        all_controls_passed=True,
+        holdout_screen=holdout_res,
+        partition_report=part_report,
+        parity_verdict=parity,
+        controls=controls,
+    )

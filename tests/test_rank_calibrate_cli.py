@@ -1,0 +1,161 @@
+"""Unit tests for Deita sibling ranker, K=2->K=8 sequential calibration, group rewards, pipectl, and CLI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tasksmith.calibrate import (
+    adjusted_group_rewards,
+    evaluate_k2_screen_efficiency,
+    run_two_stage_calibration,
+)
+from tasksmith.cli import main as cli_main
+from tasksmith.models import RolloutAttempt, SiblingCandidate, StructuralFeatures
+from tasksmith.pipectl_events import PipectlEventWriter
+from tasksmith.rank import DeitaFiltering
+
+
+def test_deita_sibling_ranker_and_cosine_diversity_filter() -> None:
+    parent_f = StructuralFeatures(
+        oracle_diff_lines=6,
+        files_touched=1,
+        unique_cli_tools=1,
+        verifier_assertions=3,
+        workspace_file_count=4,
+    )
+    rich_f = StructuralFeatures(
+        oracle_diff_lines=48,
+        files_touched=3,
+        unique_cli_tools=3,
+        verifier_assertions=9,
+        workspace_file_count=7,
+    )
+
+    c_easy = SiblingCandidate(
+        candidate_id="c-easy-saturated",
+        parent_id="p1",
+        operator="context_relocation",
+        instruction="Reconcile SQLite event ledger batches with duplicate tombstones and write audit manifest.",
+        features=parent_f,
+        parent_features=parent_f,
+        k2_pass_rate=1.0,
+        parent_pass_rate=1.0,
+    )
+    c_mixed = SiblingCandidate(
+        candidate_id="c-hard-mixed",
+        parent_id="p1",
+        operator="subgraph_ablation",
+        instruction="Implement multi-file cron range parser and leap-year schedule iterator over timezone gaps.",
+        features=rich_f,
+        parent_features=parent_f,
+        k2_pass_rate=0.5,
+        parent_pass_rate=1.0,
+    )
+    c_near_dup = SiblingCandidate(
+        candidate_id="c-hard-mixed-dup",
+        parent_id="p1",
+        operator="subgraph_ablation",
+        instruction="Implement multi-file cron range parser and leap-year schedule iterator over timezone gaps!",
+        features=rich_f,
+        parent_features=parent_f,
+        k2_pass_rate=0.5,
+        parent_pass_rate=1.0,
+    )
+
+    ranker = DeitaFiltering(max_cosine_similarity=0.85, top_k=2)
+    ranked = ranker.rank_and_filter([c_easy, c_mixed, c_near_dup])
+    assert ranked[0].candidate_id == "c-hard-mixed"
+    assert ranked[0].selected_after_diversity is True
+    # Near-identical duplicate should be rejected by cosine diversity filter!
+    dup_entry = next(r for r in ranked if r.candidate_id == "c-hard-mixed-dup")
+    assert dup_entry.selected_after_diversity is False
+    assert dup_entry.max_cosine_similarity_to_selected >= 0.85
+
+
+def test_two_stage_k2_to_k8_calibration_and_cli(tmp_path: Path) -> None:
+    # Construct 4 synthetic tasks x 8 attempts:
+    # t_easy: 8/8 -> dropped at K=2 (uses only 2 draws instead of 8!)
+    # t_mixed_a: [1, 0, 1, 0, 1, 0, 0, 1] -> 1/2 at K=2 -> promoted -> 4/8 mixed
+    # t_mixed_b: [0, 0, 1, 0, 0, 1, 0, 0] -> 0/2 at K=2 -> promoted -> 2/8 mixed
+    # t_fail: 0/8 -> 0/2 at K=2 -> promoted -> 0/8 all_fail
+    patterns = {
+        "t_easy": [1, 1, 1, 1, 1, 1, 1, 1],
+        "t_mixed_a": [1, 0, 1, 0, 1, 0, 0, 1],
+        "t_mixed_b": [0, 0, 1, 0, 0, 1, 0, 0],
+        "t_fail": [0, 0, 0, 0, 0, 0, 0, 0],
+    }
+    attempts_file = tmp_path / "attempts.jsonl"
+    full_map: dict[str, list[RolloutAttempt]] = {}
+    lines: list[str] = []
+    for tid, solves in patterns.items():
+        full_map[tid] = []
+        for slot, s in enumerate(solves):
+            att = RolloutAttempt(
+                task_id=tid,
+                slot=slot,
+                reward=float(s),
+                solved=bool(s),
+                valid=True,
+                turns=12 + slot,
+                tool_calls=8 + slot,
+                generated_tokens=2048,
+            )
+            full_map[tid].append(att)
+            lines.append(att.model_dump_json())
+    attempts_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    events_dir = tmp_path / "events"
+    writer = PipectlEventWriter(events_dir, campaign="unit-test-campaign")
+
+    summary, executed = run_two_stage_calibration(
+        sorted(patterns.keys()),
+        lambda tid, slot, stg: full_map[tid][slot].model_copy(update={"stage": stg}),
+        parent_by_task={k: "p0" for k in patterns},
+        parent_pass_rates={"p0": 1.0},
+        event_writer=writer,
+    )
+
+    assert len(executed["t_easy"]) == 2
+    assert len(executed["t_mixed_a"]) == 8
+    assert summary.dropped_at_k2 == 1
+    assert summary.promoted_to_k8 == 3
+    assert summary.rollouts_executed == 2 + 8 * 3  # 26 vs 32 naive
+    assert summary.mixed_count == 2
+    assert summary.all_pass_count == 1
+    assert summary.all_fail_count == 1
+    assert summary.directional_hardening_rate == 0.75  # 3 of 4 dropped below 1.0!
+
+    eff = evaluate_k2_screen_efficiency(full_map)
+    assert eff["mixed_recall"] == 1.0
+    assert eff["rollout_savings_fraction"] == pytest.approx(6 / 32, abs=1e-4)
+
+    # Verify pipectl events contain zero cost fields and valid schema keys
+    ev_lines = [json.loads(ln) for ln in writer.event_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(ev_lines) >= 4
+    for ev in ev_lines:
+        assert ev["v"] == 1
+        assert "cost" not in ev and "usd" not in json.dumps(ev).lower()
+
+    # Exercise CLI `calibrate` and `seed`
+    cal_out = tmp_path / "cal_out.json"
+    rc = cli_main(["calibrate", "--attempts", str(attempts_file), "--output", str(cal_out)])
+    assert rc == 0
+    assert json.loads(cal_out.read_text(encoding="utf-8"))["summary"]["mixed_count"] == 2
+
+
+def test_pass_rate_gated_group_rewards() -> None:
+    # Hard group (2/8 = 0.25 <= 0.5): ZERO deduction even on long passing rollouts!
+    hard_out = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    hard_tok = [1000, 30000, 500, 500, 500, 500, 500, 500]
+    assert adjusted_group_rewards(hard_out, hard_tok, min_pass_rate=0.5) == hard_out
+
+    # Easy group (6/8 = 0.75 > 0.5): passing rollout well above median receives bounded deduction <= 0.2
+    easy_out = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+    easy_tok = [1000, 1000, 1000, 1000, 1000, 4000, 800, 800]
+    adj = adjusted_group_rewards(easy_out, easy_tok, min_pass_rate=0.5, max_deduction=0.2)
+    assert adj[0] == pytest.approx(1.0)
+    assert adj[5] == pytest.approx(0.8)  # 4000 / 1000 - 1 = 3.0 -> clipped to 1.0 -> 1.0 - 0.2
+    assert adj[6] == 0.0
