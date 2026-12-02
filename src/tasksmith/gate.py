@@ -299,6 +299,133 @@ def run_static_hygiene_checks(
     return issues, holdout_res, part_report, pinned
 
 
+# Hold complete verifier files in one review request. A larger contract requires a
+# separate review; truncating its last assertion could turn a hidden requirement into a PASS.
+_MAX_VERIFIER_EVIDENCE_CHARS = 320_000
+
+
+def _pytest_local_imports(module: ast.Module, file: Path, source: Path, test_dirs: set[Path]) -> set[Path]:
+    """Collect test-side modules without exposing the upstream implementation in tests/source."""
+    found: set[Path] = set()
+    for node in ast.walk(module):
+        bases = (file.parent, source)
+        if isinstance(node, ast.Import):
+            names = [entry.name for entry in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = file.parent
+                for _ in range(node.level - 1):
+                    base = base.parent
+                bases = (base,)
+            prefix = node.module or ""
+            names = [prefix, *(f"{prefix}.{entry.name}".strip(".") for entry in node.names)]
+        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets):
+            try:
+                plugins = ast.literal_eval(node.value)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"Cannot resolve dynamic pytest_plugins in {file.relative_to(source)}") from exc
+            names = [plugins] if isinstance(plugins, str) else list(plugins)
+        else:
+            continue
+        for dotted in names:
+            if not isinstance(dotted, str) or not all(part.isidentifier() for part in dotted.split(".")):
+                continue
+            for base in bases:
+                path = base.joinpath(*dotted.split("."))
+                for candidate in (path.with_suffix(".py"), path / "__init__.py"):
+                    if candidate.is_file() and any(candidate.is_relative_to(root) for root in test_dirs):
+                        found.add(candidate)
+    return found
+
+
+def _blind_verifier_evidence(tests_dir: Path) -> list[str]:
+    """Collect full grader files, contract-selected test modules, applicable fixtures and test imports."""
+    blobs: list[str] = []
+    seen: set[Path] = set()
+    size = 0
+
+    def read(path: Path) -> str:
+        nonlocal size
+        if not path.is_relative_to(tests_dir) or path.resolve() != path or not path.is_file():
+            raise ValueError(f"Missing or unsafe verifier evidence: {path}")
+        rel = path.relative_to(tests_dir)
+        remaining = _MAX_VERIFIER_EVIDENCE_CHARS - size
+        with path.open(encoding="utf-8") as file:
+            body = file.read(max(0, remaining) + 1)
+        blob = f"### tests/{rel}\n```\n{body}\n```"
+        size += len(blob)
+        if size > _MAX_VERIFIER_EVIDENCE_CHARS:
+            raise ValueError(f"Verifier evidence exceeds {_MAX_VERIFIER_EVIDENCE_CHARS} characters at tests/{rel}")
+        blobs.append(blob)
+        seen.add(path)
+        return body
+
+    contract = None
+    for path in sorted(tests_dir.iterdir()):
+        if path.suffix in {".py", ".sh", ".json"} and path.is_file():
+            body = read(path)
+            if path.name == "contract.json":
+                contract = json.loads(body)
+                if not isinstance(contract, dict):
+                    raise ValueError("Invalid verifier contract in tests/contract.json")
+    if not blobs:
+        raise ValueError("No readable verifier found in tests/")
+
+    if contract is None or "test_paths" not in contract:
+        return blobs
+    selectors = contract["test_paths"]
+    if not isinstance(selectors, list) or not selectors or not all(isinstance(s, str) for s in selectors):
+        raise ValueError("Invalid pytest selectors in tests/contract.json")
+
+    source = tests_dir / "source"
+    selected_nodes: dict[Path, list[str]] = {}
+    pending: set[Path] = set()
+    test_dirs: set[Path] = set()
+    for selector in selectors:
+        rel = Path(selector.split("::", 1)[0])
+        if rel.is_absolute() or ".." in rel.parts or rel.suffix != ".py":
+            raise ValueError(f"Unsupported pytest selector: {selector}")
+        path = source / rel
+        selected_nodes.setdefault(path, []).append(selector)
+        pending.add(path)
+        for directory in path.parents:
+            if directory == source.parent:
+                break
+            if directory.name.lower() in {"test", "tests", "testing"}:
+                test_dirs.add(directory)
+            conftest = directory / "conftest.py"
+            if conftest.is_file():
+                pending.add(conftest)
+
+    while pending:
+        path = min(pending)
+        pending.remove(path)
+        if path in seen:
+            continue
+        module = ast.parse(read(path), filename=str(path))
+        for selector in selected_nodes.get(path, []):
+            scope = module.body
+            for name in selector.partition("[")[0].split("::")[1:]:
+                target = next(
+                    (
+                        item for item in scope
+                        if isinstance(item, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == name
+                    ),
+                    None,
+                )
+                if target is None:
+                    raise ValueError(f"Cannot locate selected pytest definition: {selector}")
+                scope = target.body
+        pending.update(_pytest_local_imports(module, path, source, test_dirs) - seen)
+        for directory in path.parents:
+            if directory == source:
+                break
+            init = directory / "__init__.py"
+            if init.is_file() and init not in seen and any(directory.is_relative_to(root) for root in test_dirs):
+                pending.add(init)
+    return blobs
+
+
 def run_blind_parity_judge(
     bundle_dir: Path,
     *,
@@ -340,37 +467,26 @@ def run_blind_parity_judge(
                 snippet = p.read_text(encoding="utf-8", errors="ignore")[:3500]
                 ws_snippets.append(f"### /workspace/{rel}\n```\n{snippet}\n```")
 
-    tests_dir = bundle_dir / "tests"
-    test_blobs: list[str] = []
-    for name in ("test_outputs.py", "expected.json", "contract.json", "world_check.py", "grade.py"):
-        tp = tests_dir / name
-        if tp.is_file() and tp.stat().st_size <= 48_000:
-            if name == "grade.py" and ((tests_dir / "expected.json").is_file() or (tests_dir / "contract.json").is_file()):
-                continue
-            test_blobs.append(f"### tests/{name}\n```\n{tp.read_text(encoding='utf-8', errors='ignore')[:16000]}\n```")
-    if (tests_dir / "contract.json").is_file() and (tests_dir / "source").is_dir():
-        try:
-            con_j = json.loads((tests_dir / "contract.json").read_text(encoding="utf-8"))
-            seen_tfiles: set[str] = set()
-            for sel in con_j.get("test_paths") or []:
-                rel_tf = str(sel).split("::", 1)[0]
-                if rel_tf not in seen_tfiles and len(seen_tfiles) < 4:
-                    seen_tfiles.add(rel_tf)
-                    src_tf = tests_dir / "source" / rel_tf
-                    if src_tf.is_file():
-                        test_blobs.append(
-                            f"### tests/source/{rel_tf}\n```python\n{src_tf.read_text(encoding='utf-8', errors='ignore')[:8000]}\n```"
-                        )
-        except Exception:
-            pass
-    for extra in sorted(tests_dir.glob("test_*.py")):
-        if extra.name not in {"test_outputs.py", "test_driver.py", "test_results.py"} and len(test_blobs) < 6:
-            test_blobs.append(f"### tests/{extra.name}\n```\n{extra.read_text(encoding='utf-8', errors='ignore')[:10000]}\n```")
+    try:
+        test_blobs = _blind_verifier_evidence(bundle_dir.resolve() / "tests")
+    except (OSError, ValueError, SyntaxError, TypeError, RecursionError) as exc:
+        return ParityVerdict(
+            passed=False,
+            verdict="ERROR",
+            author_model=author_model,
+            reviewer_model=reviewer_model,
+            distinct_family_verified=True,
+            summary=f"Incomplete blind review evidence: {exc}",
+        )
 
     system_prompt = (
         "You are an independent, blind cross-family specification-to-verifier auditor for Harbor RL agent environments.\n"
         "CRITICAL BLINDNESS RULE: You are deliberately NOT given `solution/`. You see ONLY what the solving agent can "
         "discover (`instruction.md` + `/workspace/` manifest & starter snippets) and what the hidden verifier grades (`tests/`).\n\n"
+        "For pytest contracts, use test_paths, pytest_args, and the grader to identify graded behavior. "
+        "Only selected tests and their dependencies are in scope; do not treat unrelated tests in the same file as requirements. "
+        "Workspace previews are partial. If assessing a graded assertion requires unprovided fixture data, "
+        "dynamic or external helpers, or an omitted workspace definition, return ERROR and name the missing evidence.\n"
         "Audit strictly for three defect classes:\n"
         "1. `fn_issues` (SETA Appendix A.3 undocumented-literal / hidden-requirement bug): Does `tests/` assert ANY "
         "filename, JSON key, CLI flag, rounding/tie-break rule, error string, return schema, or edge-case behavior "
@@ -380,7 +496,7 @@ def run_blind_parity_judge(
         "3. `brittle_assertions`: Does `tests/` inspect private helper names or implementation source strings rather "
         "than observable behavior?\n\n"
         "Respond with ONLY a single JSON object:\n"
-        '{"verdict": "PASS" or "FAIL", "fn_issues": [str, ...], "fp_issues": [str, ...], '
+        '{"verdict": "PASS" or "FAIL" or "ERROR", "fn_issues": [str, ...], "fp_issues": [str, ...], '
         '"brittle_assertions": [str, ...], "summary": str}\n'
         "Return `PASS` only when `fn_issues`, `fp_issues`, and `brittle_assertions` are all empty. "
         "Do NOT fail because `instruction.md` is concise if the needed details are present in `/workspace/`!"
@@ -420,7 +536,7 @@ def run_blind_parity_judge(
             passed = verdict_raw == "PASS" and not fn_issues and not fp_issues and not brittle
             return ParityVerdict(
                 passed=passed,
-                verdict="PASS" if passed else "FAIL",
+                verdict="PASS" if passed else ("ERROR" if verdict_raw == "ERROR" else "FAIL"),
                 author_model=author_model,
                 reviewer_model=rev_model,
                 distinct_family_verified=True,

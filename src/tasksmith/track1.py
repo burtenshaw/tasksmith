@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import hashlib
 import json
 import shutil
 import tempfile
@@ -252,6 +253,8 @@ def discover_coupled_subgraph(
             overlap_toks = sum(1 for t in module_tokens if len(t) >= 4 and t in sym_src)
             if overlap_toks:
                 score += 4.0 + min(3.0, overlap_toks * 0.5)
+        if score == 0:
+            continue
         # Multi-file Rung 3 bonus when coupled across sibling modules
         if score > 0 and sym.rel_path not in anchor_files:
             score += 2.5
@@ -384,15 +387,23 @@ def _prepare_harbor_separate_verifier_base(parent_dir: Path, child_dir: Path, ch
     toml_text = toml_path.read_text(encoding="utf-8")
     toml_data = tomllib.loads(toml_text)
     docker_image = (toml_data.get("environment") or {}).get("docker_image")
-    if not docker_image and (env_dir / "Dockerfile").is_file():
-        from tasksmith.gate import resolve_pinned_image
-        docker_image = resolve_pinned_image(parent_dir)
-
-    if docker_image and (env_dir / "source").is_dir():
-        tmp_env = child_dir / "_env_upload_tmp"
-        shutil.move(str(env_dir / "source"), str(tmp_env))
-        shutil.rmtree(env_dir)
-        shutil.move(str(tmp_env), str(env_dir))
+    workspace = env_dir
+    for name in ("source", "workspace"):
+        if (env_dir / name).is_dir():
+            workspace = env_dir / name
+            break
+    if docker_image:
+        if (env_dir / "docker-compose.yaml").exists() or (workspace / "docker-compose.yaml").exists():
+            raise ValueError("A compose definition cannot be used as a prebuilt workspace overlay")
+        if workspace != env_dir:
+            tmp_env = child_dir / "_env_upload_tmp"
+            shutil.move(str(workspace), str(tmp_env))
+            shutil.rmtree(env_dir)
+            shutil.move(str(tmp_env), str(env_dir))
+        # Harbor skips the entire starter upload when it sees a root Dockerfile.
+        # The prebuilt image already supplies the build context's runtime dependencies.
+        (env_dir / "Dockerfile").unlink(missing_ok=True)
+        workspace = env_dir
 
     # Update task.toml `[task] name` and ensure `workdir = "/workspace"` under `[environment]`
     old_name = (toml_data.get("task") or {}).get("name", parent_dir.name)
@@ -402,7 +413,7 @@ def _prepare_harbor_separate_verifier_base(parent_dir: Path, child_dir: Path, ch
     if 'workdir = "' not in toml_text and "[environment]" in toml_text:
         toml_text = toml_text.replace("[environment]\n", '[environment]\nworkdir = "/workspace"\n', 1)
     toml_path.write_text(toml_text, encoding="utf-8")
-    return env_dir
+    return workspace
 
 
 def _write_untouched_human_solution(child_dir: Path, head_ws: Path, rel_files: Sequence[str]) -> None:
@@ -518,6 +529,7 @@ def evolve_track1_bundle(
     reviewer_model: str = DEFAULT_REVIEWER_MODEL,
     fallback_reviewer_model: str | None = DEFAULT_REVIEWER_FALLBACK,
     effort: EvolutionEffort = "high",
+    ablation_count: int | None = None,
     screener: HoldoutScreener | None = None,
     operators_root: Path | None = None,
     max_repairs: int = 3,
@@ -526,6 +538,9 @@ def evolve_track1_bundle(
     """Run Track 1 complexity evolution (`context_relocation` or `subgraph_ablation`) + 5-control gate with bounded repair."""
     if operator_name not in {"context_relocation", "subgraph_ablation"}:
         raise ValueError(f"Unsupported Track 1 operator: {operator_name!r}")
+
+    if ablation_count is not None and (operator_name != "subgraph_ablation" or ablation_count < 1):
+        raise ValueError("ablation_count requires subgraph_ablation and a positive symbol count")
 
     parent_dir = parent_dir.resolve()
     child_task_id = child_dir.name
@@ -559,6 +574,7 @@ def evolve_track1_bundle(
             reviewer_model=reviewer_model,
             fallback_reviewer_model=fallback_reviewer_model,
             effort=effort,
+            ablation_count=ablation_count,
             screener=screener,
             max_repairs=max_repairs,
             traj=traj,
@@ -582,6 +598,7 @@ def _evolve_track1_with_head(
     reviewer_model: str,
     fallback_reviewer_model: str | None,
     effort: EvolutionEffort,
+    ablation_count: int | None,
     screener: HoldoutScreener | None,
     max_repairs: int,
     traj: TrajectoryLogger,
@@ -597,31 +614,37 @@ def _evolve_track1_with_head(
         else sorted(find_changed_files_and_lines(defective_ws, head_ws, source_roots).keys())
     )
 
+    want_extras = ablation_count or (2 if effort != "low" else 1)
     anchors, coupled_extras, _ = discover_coupled_subgraph(
         defective_ws,
         head_ws,
         source_subdirs=source_roots,
-        target_extra_symbols=5 if effort != "low" else 2,
+        target_extra_symbols=max(5 if effort != "low" else 2, 2 * want_extras),
     )
 
     ablated_symbols: list[PythonSymbolInfo] = []
+    necessity_controls: list[dict[str, Any]] = []
     touched_rels = list(orig_changed_rels)
     added_test_paths: list[str] = []
     verified_partial_probe_script: str | None = None
-    want_extras = 2 if effort != "low" else 1
 
     if operator_name == "subgraph_ablation" and coupled_extras:
         contract_path = child_dir / "tests" / "contract.json"
         for sym in coupled_extras:
             if len(ablated_symbols) >= want_extras:
                 break
+            if not (ws_dir / sym.rel_path).is_file():
+                continue
             prev_ws_text = (ws_dir / sym.rel_path).read_text(encoding="utf-8")
             prev_toml = (child_dir / "task.toml").read_text(encoding="utf-8")
             prev_con = contract_path.read_text(encoding="utf-8") if contract_path.is_file() else None
 
             trial_syms_in_file = [s for s in [*ablated_symbols, sym] if s.rel_path == sym.rel_path]
             base_for_file = (defective_ws / sym.rel_path).read_text(encoding="utf-8")
-            (ws_dir / sym.rel_path).write_text(ablate_symbols_in_file(base_for_file, trial_syms_in_file), encoding="utf-8")
+            trial_text = ablate_symbols_in_file(base_for_file, trial_syms_in_file)
+            if trial_text == prev_ws_text:
+                continue
+            (ws_dir / sym.rel_path).write_text(trial_text, encoding="utf-8")
 
             trial_touched = list(dict.fromkeys([*touched_rels, sym.rel_path]))
             _ensure_package_artifacts_and_submitted_files(child_dir, source_roots, trial_touched)
@@ -655,6 +678,7 @@ def _evolve_track1_with_head(
             tmp_partial.unlink(missing_ok=True)
 
             # If existing tests didn't exercise `sym` (actual_reward==1), try adding 1 upstream test file covering `sym`
+            added_test_path = None
             if not partial_res.passed and partial_res.actual_reward == 1 and contract_path.is_file():
                 con_data = json.loads(contract_path.read_text(encoding="utf-8"))
                 extra_tpaths = _find_upstream_tests_mentioning(
@@ -688,7 +712,7 @@ def _evolve_track1_with_head(
                         )
                         tmp_partial.unlink(missing_ok=True)
                         if partial_res.passed:
-                            added_test_paths.append(extra_tpaths[0])
+                            added_test_path = extra_tpaths[0]
 
             if partial_res.passed:
                 # Also verify `noop` executes >= 1 test (no conftest import crash!)
@@ -700,6 +724,14 @@ def _evolve_track1_with_head(
                 )
                 if noop_chk.passed:
                     ablated_symbols.append(sym)
+                    if added_test_path is not None:
+                        added_test_paths.append(added_test_path)
+                    necessity_controls.append({
+                        "symbol": f"{sym.rel_path}:{sym.qualname}",
+                        "probe_sha256": hashlib.sha256(partial_script_body.encode()).hexdigest(),
+                        "partial_oracle": partial_res.model_dump(),
+                        "noop": noop_chk.model_dump(),
+                    })
                     touched_rels = trial_touched
                     verified_partial_probe_script = partial_script_body
                     continue
@@ -714,6 +746,12 @@ def _evolve_track1_with_head(
         _write_untouched_human_solution(child_dir, head_ws, touched_rels)
     else:
         _write_untouched_human_solution(child_dir, head_ws, touched_rels)
+
+    if operator_name == "subgraph_ablation" and len(ablated_symbols) < (ablation_count or 1):
+        raise ValueError(
+            f"Verified {len(ablated_symbols)} additional symbols, need {ablation_count or 1} "
+            f"for subgraph_ablation of {parent_dir.name}"
+        )
 
     # Gather ground-truth diffs & test excerpts for the authoring model
     diff_chunks: list[str] = []
@@ -885,6 +923,8 @@ def _evolve_track1_with_head(
         "track": "track1",
         "operator": operator_name,
         "anchor_symbols": [f"{s.rel_path}:{s.qualname}" for s in anchors],
+        "requested_ablation_count": ablation_count,
+        "necessity_controls": necessity_controls,
         "ablated_extra_symbols": [f"{s.rel_path}:{s.qualname}" for s in ablated_symbols],
         "touched_files": touched_rels,
         "added_test_paths": added_test_paths,

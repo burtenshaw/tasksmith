@@ -83,6 +83,10 @@ def _make_sandbox_backend(args: argparse.Namespace):
 
 
 def _cmd_evolve(args: argparse.Namespace) -> int:
+    if args.ablation_count is not None and (
+        args.track != "track1" or args.operator != "subgraph_ablation" or args.ablation_count < 1
+    ):
+        raise SystemExit("--ablation-count requires Track 1 subgraph_ablation and a positive integer")
     screener = HoldoutScreener.from_manifests(args.holdout) if args.holdout else None
     inf_token = load_secret("HF_INFERENCE_TOKEN", env_file=args.env_file, fallback_keys=("HF_TOKEN",))
     llm = RouterLLMClient(token=inf_token, endpoint_url=args.router_url)
@@ -115,6 +119,7 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
             reviewer_model=args.reviewer_model,
             fallback_reviewer_model=args.reviewer_fallback,
             effort=args.effort,
+            ablation_count=args.ablation_count,
             screener=screener,
             max_repairs=args.max_repairs,
         )
@@ -219,6 +224,8 @@ def _cmd_rank(args: argparse.Namespace) -> int:
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
     """Replay or evaluate K=2 -> K=8 calibration over an attempts JSONL file."""
+    from tasksmith.calibrate import index_rollout_slots
+
     attempts_path = Path(args.attempts)
     by_task: dict[str, list[RolloutAttempt]] = {}
     for line in attempts_path.read_text(encoding="utf-8").splitlines():
@@ -227,13 +234,11 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         att = RolloutAttempt.model_validate_json(line)
         by_task.setdefault(att.task_id, []).append(att)
 
-    for tid in by_task:
-        by_task[tid].sort(key=lambda a: a.slot)
+    slots = {tid: index_rollout_slots(tid, attempts) for tid, attempts in by_task.items()}
 
     def _replay_rollout(tid: str, slot: int, stage: str) -> RolloutAttempt:
-        rows = by_task.get(tid, [])
-        if slot < len(rows):
-            return rows[slot].model_copy(update={"stage": stage})
+        if attempt := slots[tid].get(slot):
+            return attempt.model_copy(update={"stage": stage})
         return RolloutAttempt(task_id=tid, slot=slot, stage=stage, valid=False, solved=False)  # type: ignore[arg-type]
 
     writer = (
@@ -241,7 +246,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         if args.events_dir
         else None
     )
-    summary, _ = run_two_stage_calibration(
+    summary, replayed = run_two_stage_calibration(
         sorted(by_task.keys()),
         _replay_rollout,
         k_screen=args.k_screen,
@@ -249,7 +254,15 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         promote_budget=args.promote_budget,
         event_writer=writer,
     )
-    efficiency = evaluate_k2_screen_efficiency(by_task, k_screen=args.k_screen)
+    efficiency = evaluate_k2_screen_efficiency(
+        by_task,
+        k_screen=args.k_screen,
+        k_full=args.k_full,
+        promoted_tasks={r.task_id for r in summary.records if r.promoted_to_k8},
+    )
+    # Missing receipts are callbacks in the policy replay but are not executed draws.
+    observed = sum(a.slot in slots[tid] for tid, attempts in replayed.items() for a in attempts)
+    summary = summary.model_copy(update={"rollouts_executed": observed})
     payload = {"summary": summary.model_dump(), "k2_screen_efficiency": efficiency}
     out_txt = json.dumps(payload, indent=2) + "\n"
     if args.output:
@@ -282,6 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_ev.add_argument("--parent", required=True, help="Parent Harbor bundle path")
         p_ev.add_argument("--output", "-o", required=True, help="Output child Harbor bundle path")
         p_ev.add_argument("--effort", choices=("low", "medium", "high"), default="high")
+        p_ev.add_argument("--ablation-count", type=int, help="Require exactly this many additional verifier-tested symbols")
         p_ev.add_argument("--author-model", default=DEFAULT_AUTHOR_MODEL)
         p_ev.add_argument("--reviewer-model", default=DEFAULT_REVIEWER_MODEL)
         p_ev.add_argument("--reviewer-fallback", default=DEFAULT_REVIEWER_FALLBACK)

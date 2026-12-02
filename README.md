@@ -42,6 +42,7 @@ tasksmith seed ./bundles --holdout holdouts.json
 tasksmith evolve \
   --track track1 \
   --operator subgraph_ablation \
+  --ablation-count 2 \
   --parent ./bundles/example-repo-task \
   --output ./evolved/example-repo-task-g1
 

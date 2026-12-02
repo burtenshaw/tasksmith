@@ -23,7 +23,7 @@ def classify_rollout_outcome(
     solved: int,
     valid: int,
     *,
-    min_valid: int = 6,
+    min_valid: int = 8,
     min_mixed_passes: int = 1,
     max_mixed_passes: int = 7,
 ) -> CanonicalRolloutOutcome:
@@ -39,6 +39,24 @@ def classify_rollout_outcome(
     return "all_pass" if solved > 0 else "all_fail"
 
 
+def _checked_attempt(attempt: RolloutAttempt, task_id: str, slot: int) -> RolloutAttempt:
+    if (attempt.task_id, attempt.slot) != (task_id, slot):
+        raise ValueError(f"Received {attempt.task_id!r} slot {attempt.slot}, expected {task_id!r} slot {slot}")
+    if attempt.error or attempt.reward is None or not math.isfinite(attempt.reward):
+        return attempt.model_copy(update={"valid": False})
+    return attempt
+
+
+def index_rollout_slots(task_id: str, attempts: Sequence[RolloutAttempt]) -> dict[int, RolloutAttempt]:
+    """Bind each receipt to its original task and slot. Ambiguous retries require reconciliation."""
+    slots: dict[int, RolloutAttempt] = {}
+    for attempt in attempts:
+        if attempt.slot in slots:
+            raise ValueError(f"Duplicate rollout slot {attempt.slot} for {task_id!r}")
+        slots[attempt.slot] = _checked_attempt(attempt, task_id, attempt.slot)
+    return slots
+
+
 def _mean_metric(attempts: Sequence[RolloutAttempt], attr: str) -> float | None:
     vals = [float(getattr(a, attr)) for a in attempts if a.valid]
     return round(sum(vals) / len(vals), 2) if vals else None
@@ -50,6 +68,7 @@ def run_two_stage_calibration(
     *,
     parent_by_task: dict[str, str] | None = None,
     parent_pass_rates: dict[str, float] | None = None,
+    parent_valid_counts: dict[str, int] | None = None,
     arm_by_task: dict[str, str] | None = None,
     operator_by_task: dict[str, str] | None = None,
     sibling_Map: dict[str, SiblingCandidate] | None = None,
@@ -60,9 +79,18 @@ def run_two_stage_calibration(
     event_writer: PipectlEventWriter | None = None,
     stage_prefix: str = "calibrate",
 ) -> tuple[CalibrationSummary, dict[str, list[RolloutAttempt]]]:
-    """Execute sequential K=2 screening followed by K=8 confirmation on non-trivial candidates."""
+    """Screen candidates and confirm a difficulty outcome only after all full-stage slots are valid.
+
+    Supply previously confirmed baselines in parent_pass_rates, or include their valid
+    counts in parent_valid_counts when replaying a mixture of complete and partial parents.
+    """
     if k_screen < 1 or k_full <= k_screen:
         raise ValueError(f"Require 1 <= k_screen < k_full, got k_screen={k_screen}, k_full={k_full}")
+
+    if len(set(task_ids)) != len(task_ids):
+        raise ValueError("Duplicate calibration task IDs")
+    if promote_budget is not None and promote_budget < 0:
+        raise ValueError("promote_budget must be non-negative")
 
     parent_by_task = parent_by_task or {}
     parent_pass_rates = parent_pass_rates or {}
@@ -77,7 +105,7 @@ def run_two_stage_calibration(
     done_k2 = 0
     for tid in task_ids:
         for slot in range(k_screen):
-            att = rollout_fn(tid, slot, "k2")
+            att = _checked_attempt(rollout_fn(tid, slot, "k2"), tid, slot)
             attempts_by_task[tid].append(att)
             done_k2 += 1
         if event_writer is not None:
@@ -93,7 +121,7 @@ def run_two_stage_calibration(
         atts = attempts_by_task[tid]
         valid = sum(1 for a in atts if a.valid)
         solved = sum(1 for a in atts if a.valid and a.solved)
-        rate = round(solved / valid, 4) if valid > 0 else None
+        rate = round(solved / valid, 4) if valid == k_screen else None
         k2_stats[tid] = (valid, solved, rate)
         if drop_k2_all_pass and valid == k_screen and solved == k_screen:
             continue
@@ -128,7 +156,7 @@ def run_two_stage_calibration(
         if tid not in promoted_set:
             continue
         for slot in range(k_screen, k_full):
-            att = rollout_fn(tid, slot, "k8")
+            att = _checked_attempt(rollout_fn(tid, slot, "k8"), tid, slot)
             attempts_by_task[tid].append(att)
             done_s2 += 1
         if event_writer is not None:
@@ -145,24 +173,15 @@ def run_two_stage_calibration(
         k2_v, k2_s, k2_r = k2_stats[tid]
         tot_v = sum(1 for a in atts if a.valid)
         tot_s = sum(1 for a in atts if a.valid and a.solved)
-        pr = round(tot_s / tot_v, 4) if tot_v > 0 else None
+        pr = round(tot_s / tot_v, 4) if tot_v == k_full else None
 
         promoted = tid in promoted_set
-        if promoted:
-            outcome = classify_rollout_outcome(
-                tot_s,
-                tot_v,
-                min_valid=max(1, k_full - 2),
-                min_mixed_passes=1,
-                max_mixed_passes=k_full - 1,
-            )
-        else:
-            # Dropped at K=2 because 2/2 solved -> treated as all_pass screen drop
-            outcome = "all_pass" if (k2_v == k_screen and k2_s == k_screen) else "insufficient"
-
+        outcome = classify_rollout_outcome(tot_s, tot_v, min_valid=k_full, max_mixed_passes=k_full - 1)
         pid = parent_by_task.get(tid)
         p_rate = parent_pass_rates.get(pid) if pid else None
-        delta_pr = round(pr - p_rate, 4) if (pr is not None and p_rate is not None) else None
+        if parent_valid_counts is not None and parent_valid_counts.get(pid) != k_full:
+            p_rate = None
+        delta_pr = round(pr - p_rate, 4) if pr is not None and p_rate is not None else None
         hardened: bool | None = None
         if delta_pr is not None:
             hardened = delta_pr < 0.0
@@ -224,49 +243,58 @@ def evaluate_k2_screen_efficiency(
     full_k8_attempts: dict[str, Sequence[RolloutAttempt]],
     *,
     k_screen: int = 2,
+    k_full: int = 8,
+    promoted_tasks: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Given full K=8 rollouts on a cohort, measure exact K=2 -> K=8 mixed-task recall & compute savings."""
-    n_tasks = len(full_k8_attempts)
-    if n_tasks == 0:
-        return {"tasks": 0, "true_mixed": 0, "retained_mixed": 0, "mixed_recall": 1.0, "rollout_savings_fraction": 0.0}
+    """Estimate the screen policy's draws and measure mixed-task recall on fully observed tasks."""
+    if k_screen < 1 or k_full <= k_screen:
+        raise ValueError(f"Require 1 <= k_screen < k_full, got k_screen={k_screen}, k_full={k_full}")
+    if promoted_tasks is not None and not promoted_tasks.issubset(full_k8_attempts):
+        raise ValueError("Unknown task in promotion set")
 
-    true_mixed = 0
-    retained_mixed = 0
-    promoted = 0
+    true_mixed = retained_mixed = 0
+    promoted = complete = 0
+    observed = valid_count = 0
     false_drops_by_pass_count: dict[int, int] = {}
-
-    for atts in full_k8_attempts.values():
-        valid_all = [a for a in atts if a.valid]
-        solved_all = sum(1 for a in valid_all if a.solved)
-        is_true_mixed = len(valid_all) >= 6 and (1 <= solved_all < len(valid_all))
-
-        first_k2 = list(atts)[:k_screen]
-        k2_valid = sum(1 for a in first_k2 if a.valid)
-        k2_solved = sum(1 for a in first_k2 if a.valid and a.solved)
-        dropped = k2_valid == k_screen and k2_solved == k_screen
-        if not dropped:
-            promoted += 1
-
-        if is_true_mixed:
+    for tid, attempts in full_k8_attempts.items():
+        slots = index_rollout_slots(tid, attempts)
+        observed += sum(slot < k_full for slot in slots)
+        valid = {slot: a for slot, a in slots.items() if slot < k_full and a.valid}
+        valid_count += len(valid)
+        if promoted_tasks is None:
+            was_promoted = not all(slot in valid and valid[slot].solved for slot in range(k_screen))
+        else:
+            was_promoted = tid in promoted_tasks
+        promoted += int(was_promoted)
+        if len(valid) != k_full:
+            continue
+        complete += 1
+        solved = sum(a.solved for a in valid.values())
+        if 0 < solved < k_full:
             true_mixed += 1
-            if not dropped:
+            if was_promoted:
                 retained_mixed += 1
             else:
-                false_drops_by_pass_count[solved_all] = false_drops_by_pass_count.get(solved_all, 0) + 1
+                false_drops_by_pass_count[solved] = false_drops_by_pass_count.get(solved, 0) + 1
 
-    k_full = max((len(v) for v in full_k8_attempts.values()), default=8)
-    used_draws = n_tasks * k_screen + promoted * max(0, k_full - k_screen)
+    n_tasks = len(full_k8_attempts)
+    used_draws = n_tasks * k_screen + promoted * (k_full - k_screen)
     naive_draws = n_tasks * k_full
     return {
         "tasks": n_tasks,
+        "complete_tasks": complete,
+        "incomplete_tasks": n_tasks - complete,
+        "observed_rollouts": observed,
+        "valid_rollouts": valid_count,
         "true_mixed": true_mixed,
         "retained_mixed": retained_mixed,
-        "mixed_recall": round(retained_mixed / true_mixed, 4) if true_mixed > 0 else 1.0,
+        "mixed_recall": round(retained_mixed / true_mixed, 4) if true_mixed else None,
         "promoted_to_k8": promoted,
         "dropped_at_k2": n_tasks - promoted,
+        "policy_requested_rollouts": used_draws,
         "rollouts_used": used_draws,
         "naive_k8_rollouts": naive_draws,
-        "rollout_savings_fraction": round(1.0 - used_draws / naive_draws, 4) if naive_draws > 0 else 0.0,
+        "rollout_savings_fraction": round(1.0 - used_draws / naive_draws, 4) if naive_draws else 0.0,
         "false_drops_by_k8_passes": false_drops_by_pass_count,
     }
 

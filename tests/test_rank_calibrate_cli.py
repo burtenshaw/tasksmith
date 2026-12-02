@@ -124,9 +124,12 @@ def test_two_stage_k2_to_k8_calibration_and_cli(tmp_path: Path) -> None:
     assert summary.promoted_to_k8 == 3
     assert summary.rollouts_executed == 2 + 8 * 3  # 26 vs 32 naive
     assert summary.mixed_count == 2
-    assert summary.all_pass_count == 1
+    assert summary.all_pass_count == 0
+    assert summary.insufficient_count == 1
     assert summary.all_fail_count == 1
-    assert summary.directional_hardening_rate == 0.75  # 3 of 4 dropped below 1.0!
+    assert summary.directional_hardening_rate == 1.0  # Three complete comparisons.
+    easy = next(r for r in summary.records if r.task_id == "t_easy")
+    assert easy.k2_pass_rate == 1.0 and easy.delta_pass_rate is None
 
     eff = evaluate_k2_screen_efficiency(full_map)
     assert eff["mixed_recall"] == 1.0
@@ -159,3 +162,52 @@ def test_pass_rate_gated_group_rewards() -> None:
     assert adj[0] == pytest.approx(1.0)
     assert adj[5] == pytest.approx(0.8)  # 4000 / 1000 - 1 = 3.0 -> clipped to 1.0 -> 1.0 - 0.2
     assert adj[6] == 0.0
+
+
+def test_sparse_receipts_keep_their_slots_and_errors_out_of_denominators(tmp_path: Path) -> None:
+    patterns = {
+        "sparse": {1: 1.0, 2: 1.0, 3: 0.0},
+        "audit_drop": {0: 1.0, 1: 1.0, 2: 0.0, 3: 1.0},
+        "error": {0: 0.0, 1: 1.0, 2: 0.0, 3: 1.0},
+        "null": {0: 1.0, 1: None, 2: 0.0, 3: 1.0},
+    }
+    rows = [
+        RolloutAttempt(task_id=tid, slot=slot, reward=reward, solved=reward == 1,
+                       error="capture failed" if (tid, slot) == ("error", 2) else None)
+        for tid, slots in patterns.items() for slot, reward in reversed(slots.items())
+    ]
+    inp, out = tmp_path / "attempts.jsonl", tmp_path / "report.json"
+    inp.write_text("\n".join(row.model_dump_json() for row in rows))
+    cli_main(["calibrate", "--attempts", str(inp), "--k-full", "4", "--output", str(out)])
+    report = json.loads(out.read_text())
+    records = {r["task_id"]: r for r in report["summary"]["records"]}
+    assert report["k2_screen_efficiency"]["policy_requested_rollouts"] == 14
+    assert report["summary"]["rollouts_executed"] == 13
+    assert records["sparse"]["k2_valid"] == 1 and records["sparse"]["promoted_to_k8"]
+    assert records["sparse"]["k2_pass_rate"] is None
+    assert all(r["pass_rate"] is None for r in records.values())
+    assert records["error"]["total_valid"] == records["null"]["total_valid"] == 3
+    assert {r["outcome"] for r in records.values()} == {"insufficient"}
+    audit = report["k2_screen_efficiency"]
+    assert (audit["complete_tasks"], audit["incomplete_tasks"]) == (1, 3)
+    assert (audit["true_mixed"], audit["retained_mixed"], audit["mixed_recall"]) == (1, 0, 0.0)
+    assert (audit["observed_rollouts"], audit["valid_rollouts"]) == (15, 13)
+    inp.write_text(inp.read_text() + "\n" + rows[0].model_dump_json())
+    with pytest.raises(ValueError, match="Duplicate rollout slot"):
+        cli_main(["calibrate", "--attempts", str(inp), "--k-full", "4"])
+
+
+def test_online_receipt_identity_and_incomplete_parent_comparison() -> None:
+    def wrong_slot(tid: str, slot: int, stage: str) -> RolloutAttempt:
+        return RolloutAttempt(task_id=tid, slot=0, reward=0, solved=False)
+
+    with pytest.raises(ValueError, match="expected .*slot 1"):
+        run_two_stage_calibration(["child"], wrong_slot)
+    summary, _ = run_two_stage_calibration(
+        ["child"], lambda tid, slot, stage: RolloutAttempt(task_id=tid, slot=slot, reward=0),
+        parent_by_task={"child": "parent"}, parent_pass_rates={"parent": 1.0},
+        parent_valid_counts={"parent": 2},
+    )
+    assert summary.all_fail_count == 1
+    assert summary.directional_hardening_rate is None and summary.records[0].delta_pass_rate is None
+    assert evaluate_k2_screen_efficiency({"missing": []})["mixed_recall"] is None

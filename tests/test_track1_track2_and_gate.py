@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tasksmith.gate import LocalSubprocessBackend, run_five_control_gate, scrub_git_and_normalize_mtimes
 from tasksmith.track1 import discover_coupled_subgraph, evolve_track1_bundle
 from tasksmith.track2 import evolve_track2_bundle
@@ -188,12 +190,18 @@ def test_track1_subgraph_ablation_preserves_untouched_human_code_and_passes_5_co
         operator_name="subgraph_ablation",
         llm_client=mock_llm,  # type: ignore[arg-type]
         sandbox_backend=backend,
+        ablation_count=1,
         author_model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
         reviewer_model="zai-org/GLM-5.3",
     )
 
     assert receipt.all_controls_passed, receipt.failure_reason
     assert meta["ablated_extra_symbols"] == ["calclib/ledger.py:summarize_fees"]
+    assert meta["requested_ablation_count"] == 1
+    (necessity,) = meta["necessity_controls"]
+    assert necessity["symbol"] == meta["ablated_extra_symbols"][0]
+    assert necessity["partial_oracle"]["failed_tests"] > 0
+    assert necessity["noop"]["executed_tests"] > 0
     # Verify untouched human reference code byte-for-byte identity!
     assert (child_dir / "solution" / "reference" / "calclib" / "rates.py").read_bytes() == (
         head_ws / "calclib" / "rates.py"
@@ -207,6 +215,41 @@ def test_track1_subgraph_ablation_preserves_untouched_human_code_and_passes_5_co
     # Verify blind reviewer NEVER saw `/solution/`!
     reviewer_prompt = mock_llm.calls[1]["messages"][1]["content"]
     assert "solution/reference" not in reviewer_prompt
+
+
+def test_ablation_requires_requested_number_of_coupled_symbols(tmp_path: Path) -> None:
+    parent = _build_synthetic_track1_parent(tmp_path)
+    # A same-module function of convenient size has no call edge to the anchor.
+    unrelated = "\n\ndef unrelated(x):\n" + "    x += 1\n" * 8 + "    return x\n"
+    for src in ("tests/source", "environment/source", "solution/reference"):
+        path = parent / src / "calclib/rates.py"
+        with path.open("a") as out:
+            out.write(unrelated)
+    with pytest.raises(ValueError, match="Verified 1 additional symbols, need 2"):
+        evolve_track1_bundle(
+            parent,
+            tmp_path / "over-target",
+            operator_name="subgraph_ablation",
+            ablation_count=2,
+            llm_client=MockRouterLLMClient([]),  # type: ignore[arg-type]
+            sandbox_backend=LocalSubprocessBackend(python_executable=sys.executable),
+        )
+
+
+def test_flat_prebuilt_starter_keeps_harbor_upload_enabled(tmp_path: Path) -> None:
+    from tasksmith.track1 import _prepare_harbor_separate_verifier_base
+
+    parent = _build_synthetic_track1_parent(tmp_path)
+    env = parent / "environment"
+    (env / "source/calclib").rename(env / "calclib")
+    (env / "source/.git/HEAD").unlink()
+    (env / "source/.git").rmdir()
+    (env / "source").rmdir()
+    child = tmp_path / "child"
+    workspace = _prepare_harbor_separate_verifier_base(parent, child, child.name)
+    assert (workspace / "calclib/rates.py").read_bytes() == (env / "calclib/rates.py").read_bytes()
+    assert not (workspace / "Dockerfile").exists()
+    assert (env / "Dockerfile").is_file()
 
 
 def test_track2_solution_first_executes_sandbox_before_test_alignment(tmp_path: Path) -> None:
