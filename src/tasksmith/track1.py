@@ -213,9 +213,25 @@ def discover_coupled_subgraph(
                 for tok in ast_like_identifiers(ln):
                     module_tokens.add(tok)
 
+    # Build set of functions called at module top-level (import time) so ablating never crashes conftest import!
+    module_import_time_calls: set[str] = set()
+    for rel_f in {s.rel_path for s in all_symbols}:
+        try:
+            mod_ast = ast.parse((head_root / rel_f).read_text(encoding="utf-8", errors="ignore"))
+            for stmt in mod_ast.body:
+                if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    module_import_time_calls.update(_extract_calls(stmt))
+                elif isinstance(stmt, ast.ClassDef):
+                    for dec in stmt.decorator_list:
+                        module_import_time_calls.update(_extract_calls(dec))
+        except Exception:
+            pass
+
     scored_extras: list[tuple[float, PythonSymbolInfo]] = []
     for sym in all_symbols:
         if (sym.rel_path, sym.qualname) in anchor_keys:
+            continue
+        if sym.func_name in module_import_time_calls or sym.func_name.startswith("_compile"):
             continue
         if sym.line_count < 5 or sym.line_count > 90:
             continue
@@ -309,6 +325,15 @@ def materialize_parent_trees(parent_dir: Path) -> tuple[Path, Path, list[str], d
     if contract_path.is_file():
         con = json.loads(contract_path.read_text(encoding="utf-8"))
         source_roots = list(con.get("submitted_roots") or [])
+        if not source_roots and con.get("submitted_files"):
+            derived: list[str] = []
+            for sf in con["submitted_files"]:
+                parts = Path(sf).parts
+                if parts[0] == "src" and len(parts) >= 2:
+                    derived.append(f"src/{parts[1]}")
+                elif len(parts) >= 1:
+                    derived.append(parts[0])
+            source_roots = list(dict.fromkeys(derived))
     else:
         source_roots = [
             p.name
@@ -413,24 +438,58 @@ def _find_upstream_tests_mentioning(head_ws: Path, func_names: set[str], existin
     return [rel for _, rel in candidates[:2]]
 
 
-def _sync_contract_expected_passes_from_oracle(
+def _ensure_package_artifacts_and_submitted_files(
     child_dir: Path,
-    sandbox_backend: SandboxBackend,
-) -> bool:
-    """Run Oracle once via `sandbox_backend` if `contract.json` test_paths expanded, syncing exact `expected_passes` from untouched head."""
+    source_roots: Sequence[str],
+    touched_rels: Sequence[str],
+) -> None:
+    """Ensure `task.toml` `[[artifacts]]` and `tests/contract.json` cover all `touched_rels`."""
     contract_path = child_dir / "tests" / "contract.json"
-    if not contract_path.is_file():
-        return True
-    # Run oracle trial; if result.json statuses exist in diagnostic or passes cleanly, verify
-    receipt = sandbox_backend.run_separate_verifier_trial(
-        child_dir,
-        control_name="oracle",
-        agent_script_path=child_dir / "solution" / "solve.sh",
-        expected_reward=1,
-    )
-    if receipt.passed:
-        return True
-    return False
+    if contract_path.is_file():
+        con = json.loads(contract_path.read_text(encoding="utf-8"))
+        sub_files = list(con.get("submitted_files") or [])
+        changed = False
+        for rel in touched_rels:
+            if rel not in sub_files:
+                sub_files.append(rel)
+                changed = True
+        if changed:
+            con["submitted_files"] = sorted(sub_files)
+            contract_path.write_text(json.dumps(con, indent=2) + "\n", encoding="utf-8")
+
+    toml_path = child_dir / "task.toml"
+    if toml_path.is_file() and source_roots:
+        toml_txt = toml_path.read_text(encoding="utf-8")
+        td = tomllib.loads(toml_txt)
+        arts = td.get("artifacts") or []
+        desired = [f"/workspace/{sr.strip('/')}" for sr in source_roots]
+        existing_srcs = [str(a.get("source") or "") for a in arts if isinstance(a, dict)]
+        needs_widen = any(
+            not any(d == ex or ex.rstrip("/") == d for ex in existing_srcs)
+            for d in desired
+        )
+        if needs_widen and "[[artifacts]]" in toml_txt:
+            head_part = toml_txt.split("[[artifacts]]", 1)[0].rstrip() + "\n\n"
+            art_blocks = []
+            for d in desired:
+                art_blocks.append(
+                    f'[[artifacts]]\nsource = {json.dumps(d)}\nexclude = ["__pycache__", "*.pyc", ".pytest_cache"]\n'
+                )
+            toml_path.write_text(head_part + "\n".join(art_blocks), encoding="utf-8")
+
+
+def _extract_result_json_from_diag(diag: str) -> dict[str, Any] | None:
+    marker = "RESULT_JSON:"
+    idx = diag.rfind(marker)
+    if idx != -1:
+        raw = diag[idx + len(marker) :].strip()
+        for ln in raw.splitlines():
+            if ln.strip().startswith("{"):
+                try:
+                    return json.loads(ln.strip())
+                except Exception:
+                    pass
+    return None
 
 
 def evolve_track1_bundle(
@@ -527,42 +586,51 @@ def _evolve_track1_with_head(
         defective_ws,
         head_ws,
         source_subdirs=source_roots,
-        target_extra_symbols=2 if effort != "low" else 1,
+        target_extra_symbols=5 if effort != "low" else 2,
     )
 
     ablated_symbols: list[PythonSymbolInfo] = []
     touched_rels = list(orig_changed_rels)
     added_test_paths: list[str] = []
+    verified_partial_probe_script: str | None = None
+    want_extras = 2 if effort != "low" else 1
 
     if operator_name == "subgraph_ablation" and coupled_extras:
-        # Apply Rung 2/3 ablation to the coupled caller/callee symbols on top of the defective workspace!
-        by_file: dict[str, list[PythonSymbolInfo]] = {}
-        for sym in coupled_extras:
-            by_file.setdefault(sym.rel_path, []).append(sym)
-        for rel, syms in by_file.items():
-            base_text = (ws_dir / rel).read_text(encoding="utf-8")
-            ablated_text = ablate_symbols_in_file(base_text, syms)
-            (ws_dir / rel).write_text(ablated_text, encoding="utf-8")
-            ablated_symbols.extend(syms)
-            if rel not in touched_rels:
-                touched_rels.append(rel)
-
-        # Check if existing contract.json already fails when ONLY original PR patch is restored;
-        # if not, check if an upstream test file can be added cleanly!
-        _write_untouched_human_solution(child_dir, head_ws, touched_rels)
         contract_path = child_dir / "tests" / "contract.json"
-        if contract_path.is_file():
-            # Test whether partial-only restore already fails existing contract tests
+        for sym in coupled_extras:
+            if len(ablated_symbols) >= want_extras:
+                break
+            prev_ws_text = (ws_dir / sym.rel_path).read_text(encoding="utf-8")
+            prev_toml = (child_dir / "task.toml").read_text(encoding="utf-8")
+            prev_con = contract_path.read_text(encoding="utf-8") if contract_path.is_file() else None
+
+            trial_syms_in_file = [s for s in [*ablated_symbols, sym] if s.rel_path == sym.rel_path]
+            base_for_file = (defective_ws / sym.rel_path).read_text(encoding="utf-8")
+            (ws_dir / sym.rel_path).write_text(ablate_symbols_in_file(base_for_file, trial_syms_in_file), encoding="utf-8")
+
+            trial_touched = list(dict.fromkeys([*touched_rels, sym.rel_path]))
+            _ensure_package_artifacts_and_submitted_files(child_dir, source_roots, trial_touched)
+            _write_untouched_human_solution(child_dir, head_ws, trial_touched)
+
+            # Build partial-restore probe: restore full merged head EXCEPT keep `[sym]` (and already-accepted extras) ablated!
             tmp_partial = child_dir / "probes" / "_partial_check.sh"
             tmp_partial.parent.mkdir(parents=True, exist_ok=True)
-            partial_lines = ["#!/bin/sh", "set -eu"]
-            for orel in orig_changed_rels:
-                p_par = Path(orel).parent.as_posix()
+            p_lines = ["#!/bin/bash", "set -euo pipefail"]
+            for trel in trial_touched:
+                p_par = Path(trel).parent.as_posix()
                 if p_par and p_par != ".":
-                    partial_lines.append(f"mkdir -p -- /workspace/{p_par}")
-                partial_lines.append(f"cp /solution/reference/{orel} /workspace/{orel}")
-            tmp_partial.write_text("\n".join(partial_lines) + "\n", encoding="utf-8")
+                    p_lines.append(f"mkdir -p -- /workspace/{p_par}")
+                syms_here = [s for s in [*ablated_symbols, sym] if s.rel_path == trel]
+                if not syms_here:
+                    p_lines.append(f"cp /solution/reference/{trel} /workspace/{trel}")
+                else:
+                    head_with_extra_ablated = ablate_symbols_in_file((head_ws / trel).read_text(encoding="utf-8"), syms_here)
+                    eof_tag = f"EOF_TS_{ abs(hash(trel)) % 100000 }"
+                    p_lines.append(f"cat <<'{eof_tag}' > /workspace/{trel}\n{head_with_extra_ablated.rstrip()}\n{eof_tag}")
+            partial_script_body = "\n".join(p_lines) + "\n"
+            tmp_partial.write_text(partial_script_body, encoding="utf-8")
             tmp_partial.chmod(0o755)
+
             partial_res = sandbox_backend.run_separate_verifier_trial(
                 child_dir,
                 control_name="known_wrong_probe",
@@ -571,46 +639,64 @@ def _evolve_track1_with_head(
             )
             tmp_partial.unlink(missing_ok=True)
 
-            if not partial_res.passed:
-                # Existing PR test selection didn't exercise the widened caller! Add upstream test file & sync statuses
+            # If existing tests didn't exercise `sym` (actual_reward==1), try adding 1 upstream test file covering `sym`
+            if not partial_res.passed and partial_res.actual_reward == 1 and contract_path.is_file():
                 con_data = json.loads(contract_path.read_text(encoding="utf-8"))
                 extra_tpaths = _find_upstream_tests_mentioning(
                     head_ws,
-                    {s.func_name for s in ablated_symbols},
+                    {sym.func_name},
                     con_data.get("test_paths") or [],
                 )
                 if extra_tpaths:
-                    old_con = json.loads(contract_path.read_text(encoding="utf-8"))
-                    con_data["test_paths"] = list(dict.fromkeys([*(con_data.get("test_paths") or []), *extra_tpaths]))
+                    con_data["test_paths"] = list(dict.fromkeys([*(con_data.get("test_paths") or []), extra_tpaths[0]]))
                     contract_path.write_text(json.dumps(con_data, indent=2) + "\n", encoding="utf-8")
-                    # Run oracle once to read exact statuses JSON from diagnostic or revert if incompatible
                     probe_oracle = sandbox_backend.run_separate_verifier_trial(
                         child_dir,
                         control_name="oracle",
                         agent_script_path=child_dir / "solution" / "solve.sh",
                         expected_reward=1,
                     )
-                    # Parse `"statuses": {...}` if printed or check if passed
-                    if not probe_oracle.passed:
-                        # Extract passed statuses from result.json if present in diagnostic, else restore original contract
-                        m_idx = probe_oracle.diagnostic.find('{"passed":')
-                        synced = False
-                        if m_idx >= 0:
-                            try:
-                                rj = json.loads(probe_oracle.diagnostic[m_idx:].splitlines()[0])
-                                statuses = rj.get("statuses") or {}
-                                if rj.get("returncode") == 0 and statuses:
-                                    con_data["expected_passes"] = sorted(
-                                        k for k, v in statuses.items() if v == "PASSED"
-                                    )
-                                    contract_path.write_text(json.dumps(con_data, indent=2) + "\n", encoding="utf-8")
-                                    if _sync_contract_expected_passes_from_oracle(child_dir, sandbox_backend):
-                                        added_test_paths = extra_tpaths
-                                        synced = True
-                            except Exception:
-                                synced = False
-                        if not synced:
-                            contract_path.write_text(json.dumps(old_con, indent=2) + "\n", encoding="utf-8")
+                    rj = _extract_result_json_from_diag(probe_oracle.diagnostic)
+                    if probe_oracle.passed or (rj and rj.get("returncode") == 0 and rj.get("statuses")):
+                        if not probe_oracle.passed and rj:
+                            con_data["expected_passes"] = sorted(
+                                k for k, v in (rj.get("statuses") or {}).items() if v == "PASSED"
+                            )
+                            contract_path.write_text(json.dumps(con_data, indent=2) + "\n", encoding="utf-8")
+                        tmp_partial.write_text(partial_script_body, encoding="utf-8")
+                        tmp_partial.chmod(0o755)
+                        partial_res = sandbox_backend.run_separate_verifier_trial(
+                            child_dir,
+                            control_name="known_wrong_probe",
+                            agent_script_path=tmp_partial,
+                            expected_reward=0,
+                        )
+                        tmp_partial.unlink(missing_ok=True)
+                        if partial_res.passed:
+                            added_test_paths.append(extra_tpaths[0])
+
+            if partial_res.passed:
+                # Also verify `noop` executes >= 1 test (no conftest import crash!)
+                noop_chk = sandbox_backend.run_separate_verifier_trial(
+                    child_dir,
+                    control_name="noop",
+                    agent_script_path=None,
+                    expected_reward=0,
+                )
+                if noop_chk.passed:
+                    ablated_symbols.append(sym)
+                    touched_rels = trial_touched
+                    verified_partial_probe_script = partial_script_body
+                    continue
+
+            # Revert un-exercised or import-breaking symbol cleanly and try next candidate!
+            (ws_dir / sym.rel_path).write_text(prev_ws_text, encoding="utf-8")
+            (child_dir / "task.toml").write_text(prev_toml, encoding="utf-8")
+            if prev_con is not None and contract_path.is_file():
+                contract_path.write_text(prev_con, encoding="utf-8")
+
+        _ensure_package_artifacts_and_submitted_files(child_dir, source_roots, touched_rels)
+        _write_untouched_human_solution(child_dir, head_ws, touched_rels)
     else:
         _write_untouched_human_solution(child_dir, head_ws, touched_rels)
 
@@ -651,7 +737,7 @@ def _evolve_track1_with_head(
         "<<<FILE: instruction.md>>>\n...contents...\n<<<END_FILE>>>\n"
         "<<<FILE: context/repro_notes.txt>>>\n...raw logs/inputs/configs relocated out of instruction.md...\n<<<END_FILE>>>\n"
         "<<<FILE: probes/known_wrong.sh>>>\n#!/bin/bash\nset -euo pipefail\n...writes a syntax-valid Python counterexample/incomplete fix into /workspace/<pkg>/... that MUST FAIL the tests (reward 0)...\n<<<END_FILE>>>\n"
-        "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/bash\nset -euo pipefail\n...writes a clean, semantically equivalent alternative implementation (distinct variable/helper structure, NOT a byte-copy of /solution) into /workspace/<pkg>/... that MUST PASS all tests (reward 1)...\n<<<END_FILE>>>\n"
+        "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/bash\nset -euo pipefail\n...writes a clean, semantically equivalent alternative implementation (distinct variable/helper structure, NOT a byte-copy of /solution; replace target `def` via Python `ast` line numbers or write the complete file — NEVER use fragile multi-line `assert old in text` substring replacement!) into /workspace/<pkg>/... that MUST PASS all tests (reward 1)...\n<<<END_FILE>>>\n"
         "2. `instruction.md` MUST be strictly 90 to 165 words (hard gate: 80..180 words!), written as a natural colleague handoff.\n"
         f"3. NEVER mention internal module file paths {forbidden_internal_paths} or `a() -> b() -> c()` call chains in `instruction.md`! "
         "Name the package/public API and point to `/workspace/context/` for reproduction cases and edge-case logs.\n"
@@ -710,17 +796,11 @@ def _evolve_track1_with_head(
     )
     _apply_author_files(author_files)
 
-    # If subgraph_ablation has coupled symbols and partial PR restoration fails, prefer deterministic partial-restore known_wrong probe if LLM omitted it
-    if not (child_dir / "probes" / "known_wrong.sh").is_file() and ablated_symbols and orig_changed_rels:
-        kw_lines = ["#!/bin/sh", "set -eu"]
-        for orel in orig_changed_rels:
-            p_par = Path(orel).parent.as_posix()
-            if p_par and p_par != ".":
-                kw_lines.append(f"mkdir -p -- /workspace/{p_par}")
-            kw_lines.append(f"cp /solution/reference/{orel} /workspace/{orel}")
+    # Always install the sandbox-verified partial-restore probe as `probes/known_wrong.sh` when available!
+    if verified_partial_probe_script is not None:
         kw_path = child_dir / "probes" / "known_wrong.sh"
         kw_path.parent.mkdir(parents=True, exist_ok=True)
-        kw_path.write_text("\n".join(kw_lines) + "\n", encoding="utf-8")
+        kw_path.write_text(verified_partial_probe_script, encoding="utf-8")
         kw_path.chmod(0o755)
 
     last_receipt: GateReceipt | None = None

@@ -777,7 +777,7 @@ class HFSandboxBackend:
 
         agent_sbx_id: str | None = None
         ver_sbx_id: str | None = None
-        collected_tars: list[tuple[str, bytes]] = []
+        collected_tars: list[tuple[str, str, bytes]] = []
         mtimes_ok = True
         git_ok = True
 
@@ -819,16 +819,19 @@ class HFSandboxBackend:
                         )
 
                     for src_path in artifact_sources:
-                        pack_res = sbx_a.run(
-                            f"test -e {shlex.quote(src_path)} && tar -C {shlex.quote(src_path)} "
-                            f"--exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='.git' "
-                            f"-czf - . | base64 | tr -d '\\n'",
-                            shell=True,
-                            check=False,
-                            timeout=60.0,
+                        q_src = shlex.quote(src_path)
+                        pack_cmd = (
+                            f"if [ -d {q_src} ]; then "
+                            f"echo DIR; tar -C {q_src} --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='.git' -czf - . | base64 | tr -d '\\n'; "
+                            f"elif [ -f {q_src} ]; then "
+                            f"echo FILE; tar -C $(dirname {q_src}) -czf - $(basename {q_src}) | base64 | tr -d '\\n'; "
+                            f"fi"
                         )
+                        pack_res = sbx_a.run(pack_cmd, shell=True, check=False, timeout=60.0)
                         if pack_res.exit_code == 0 and (pack_res.stdout or "").strip():
-                            collected_tars.append((src_path, base64.b64decode(pack_res.stdout.strip())))
+                            out_lines = pack_res.stdout.strip().splitlines()
+                            if len(out_lines) >= 2 and out_lines[0] in ("DIR", "FILE"):
+                                collected_tars.append((src_path, out_lines[0], base64.b64decode("".join(out_lines[1:]))))
                 finally:
                     self._delete_sandbox_safely(sbx_a)
 
@@ -844,9 +847,15 @@ class HFSandboxBackend:
                 mtimes_ok = mtimes_ok and v_mtimes_ok
                 git_ok = git_ok and v_git_ok
 
-                for src_path, raw_bytes in collected_tars:
-                    sbx_v.run(f"rm -rf {shlex.quote(src_path)} && mkdir -p {shlex.quote(src_path)}", shell=True, check=False, timeout=20.0)
-                    self._upload_b64_tar(sbx_v, raw_bytes, src_path)
+                for src_path, src_kind, raw_bytes in collected_tars:
+                    q_src = shlex.quote(src_path)
+                    if src_kind == "FILE":
+                        parent_dir_remote = str(Path(src_path).parent)
+                        sbx_v.run(f"rm -rf {q_src} && mkdir -p {shlex.quote(parent_dir_remote)}", shell=True, check=False, timeout=20.0)
+                        self._upload_b64_tar(sbx_v, raw_bytes, parent_dir_remote)
+                    else:
+                        sbx_v.run(f"rm -rf {q_src} && mkdir -p {q_src}", shell=True, check=False, timeout=20.0)
+                        self._upload_b64_tar(sbx_v, raw_bytes, src_path)
 
                 # Ensure pytest exists or install stdlib shim if needed
                 has_pytest = sbx_v.run("python3 -I -c 'import pytest'", shell=True, check=False, timeout=15.0)
