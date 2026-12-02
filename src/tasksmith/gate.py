@@ -588,6 +588,15 @@ def _summarize_verifier_output(combined_out: str, max_chars: int = 3600) -> str:
     return (combined_out[:900] + "\n...[truncated]...\n" + combined_out[-(max_chars - 950) :]).strip()
 
 
+def _has_behavioral_diagnostic(stdout: str) -> bool:
+    if not _IMPORT_OR_SYNTAX_ERR_RE.search(stdout):
+        return True
+    # A dependency error in one pytest case does not erase another case's assertion failure.
+    failures = stdout.split(" short test summary info ")[0]
+    cases = re.split(r"^_{2,} [^\n]+ _{2,}\s*$", failures, flags=re.MULTILINE)[1:]
+    return any(case.strip() and not _IMPORT_OR_SYNTAX_ERR_RE.search(case) for case in cases)
+
+
 def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_json: str, stdout: str) -> tuple[int, int, bool]:
     """Extract `(executed_tests, failed_tests, behavioral_failure_verified)` from verifier artifacts."""
     if junit_xml.strip():
@@ -597,6 +606,7 @@ def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_j
             tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
             failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
             errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+            skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
             has_behavioral = False
             for tc in root.iter("testcase"):
                 fl = tc.find("failure")
@@ -604,16 +614,17 @@ def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_j
                     txt = f"{fl.attrib.get('type', '')} {fl.attrib.get('message', '')} {fl.text or ''}"
                     if not _IMPORT_OR_SYNTAX_ERR_RE.search(txt):
                         has_behavioral = True
-            return tests, failures + errors, (has_behavioral if (failures + errors) > 0 else True)
+            return max(0, tests - skipped - errors), failures, has_behavioral
         except ET.ParseError:
             pass
 
     if details_json.strip():
         try:
             d = json.loads(details_json)
-            tot = int(d.get("total", 0))
-            passed = int(d.get("passed", 0))
-            return tot, max(0, tot - passed), True
+            tot = int(d["total"])
+            passed = int(d["passed"])
+            if 0 <= passed <= tot:
+                return tot, tot - passed, passed < tot and _has_behavioral_diagnostic(stdout)
         except Exception:
             pass
 
@@ -622,9 +633,9 @@ def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_j
             r = json.loads(result_json)
             statuses = r.get("statuses") or {}
             if statuses:
-                tot = len(statuses)
-                fails = sum(1 for v in statuses.values() if str(v).lower() != "passed")
-                return tot, fails, True
+                outcomes = [str(v).lower() for v in statuses.values()]
+                fails = outcomes.count("failed")
+                return outcomes.count("passed") + fails, fails, fails > 0 and _has_behavioral_diagnostic(stdout)
         except Exception:
             pass
 
@@ -632,7 +643,7 @@ def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_j
     m_fail = re.search(r"(\d+)\s+failed", stdout)
     p_cnt = int(m_pass.group(1)) if m_pass else 0
     f_cnt = int(m_fail.group(1)) if m_fail else 0
-    beh_ok = not bool(_IMPORT_OR_SYNTAX_ERR_RE.search(stdout)) if f_cnt == 0 else True
+    beh_ok = f_cnt > 0 and _has_behavioral_diagnostic(stdout)
     return p_cnt + f_cnt, f_cnt, beh_ok
 
 
@@ -704,8 +715,8 @@ class LocalSubprocessBackend:
                     return ControlTrialReceipt(
                         control_name=control_name,  # type: ignore[arg-type]
                         expected_reward=expected_reward,
-                        actual_reward=0,
-                        passed=(expected_reward == 0),
+                        actual_reward=None,
+                        passed=False,
                         separate_verifier=True,
                         behavioral_failure_verified=False,
                         wall_sec=round(time.perf_counter() - t0, 4),
@@ -953,8 +964,8 @@ class HFSandboxBackend:
                         return ControlTrialReceipt(
                             control_name=control_name,  # type: ignore[arg-type]
                             expected_reward=expected_reward,
-                            actual_reward=0,
-                            passed=(expected_reward == 0 and control_name != "known_wrong_probe"),
+                            actual_reward=None,
+                            passed=False,
                             separate_verifier=True,
                             behavioral_failure_verified=False,
                             agent_sandbox_id=agent_sbx_id,
