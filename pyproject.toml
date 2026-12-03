@@ -1,6 +1,6 @@
 [project]
 name = "tasksmith"
-version = "0.0.0"
+version = "0.0.2"
 description = "Generate verifiable Harbor coding tasks from pull requests."
 readme = "README.md"
 license = "Apache-2.0"
