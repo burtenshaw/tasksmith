@@ -58,8 +58,11 @@ For behavioral calibration, the rollout producer should record `verified_grade`
 as 0 or 1 after binding the verifier result to the task and learner submission.
 Record token-capture eligibility in `trace_valid` and any capture failure in
 `trace_error`. A graded attempt still counts when its trace is unusable for
-training. Store the learner submission before the sandbox closes, and include
-its location and SHA-256 digest in the `solution` object (`ref`, `sha256`).
+training. Before closing the sandbox, call
+`tasksmith.retain_submission(collected_file, store_dir)` on the learner file
+or archive used by the verifier. Set the receipt's `solution` to the returned
+location and SHA-256 digest. If the verifier recorded a digest, pass it as
+`expected_sha256` to check the source while copying.
 
 Use `tasksmith calibrate --attempts attempts.jsonl --solutions-output solutions.jsonl`
 to index correct submissions across every observed slot, including draws outside

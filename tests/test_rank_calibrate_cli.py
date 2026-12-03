@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from tasksmith.cli import main as cli_main
 from tasksmith.models import RolloutAttempt, SiblingCandidate, StructuralFeatures
 from tasksmith.pipectl_events import PipectlEventWriter
 from tasksmith.rank import DeitaFiltering
+from tasksmith.submissions import retain_submission
 
 
 def test_deita_sibling_ranker_and_cosine_diversity_filter() -> None:
@@ -252,3 +254,27 @@ def test_behavioral_grades_and_solution_index_survive_capture_rejection(tmp_path
 def test_malformed_grade_receipts(fields: dict) -> None:
     with pytest.raises(ValueError):
         RolloutAttempt(task_id="sample", slot=0, **fields)
+
+
+def test_retain_submission_survives_trial_cleanup_and_replay(tmp_path: Path) -> None:
+    source, store = tmp_path / "answer.tar.gz", tmp_path / "solutions"
+    payload = b"collected learner output"
+    source.write_bytes(payload)
+    expected = sha256(payload).hexdigest()
+    artifact = retain_submission(source, store, expected_sha256=expected)
+    assert retain_submission(source, store) == artifact
+    with pytest.raises(ValueError, match="verified digest"):
+        retain_submission(source, store, expected_sha256="0" * 64)
+    retained = Path(artifact.ref)
+    assert list(store.iterdir()) == [retained]
+    source.unlink()
+    assert retained.read_bytes() == payload and artifact.sha256 == expected
+
+    source.write_bytes(payload)
+    retained.write_bytes(b"damaged stored file")
+    with pytest.raises(ValueError, match="digest verification"):
+        retain_submission(source, store, expected_sha256=expected)
+    retained.unlink()
+    retained.symlink_to(source)
+    with pytest.raises(ValueError, match="regular file"):
+        retain_submission(source, store, expected_sha256=expected)

@@ -23,6 +23,7 @@ from tasksmith.models import (
     StructuralFeatures,
     TrackKind,
 )
+from tasksmith.submissions import retain_submission
 
 __all__ = [
     "__version__",
@@ -43,4 +44,5 @@ __all__ = [
     "SolutionArtifact",
     "StructuralFeatures",
     "TrackKind",
+    "retain_submission",
 ]
