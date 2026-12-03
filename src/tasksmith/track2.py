@@ -505,6 +505,7 @@ def evolve_track2_bundle(
 
         # STEP 3: Align `tests/test_outputs.py`, `instruction.md`, and `probes/{known_wrong,valid_alternative}.sh` to observed execution!
         step3_sys = (
+            f"{op_con.prompt_text.strip()}\n\n"
             "SOLUTION-FIRST STAGE 3 (ALIGN VERIFIER & INSTRUCTION TO OBSERVED EXECUTION):\n"
             "You are given the EXACT ground-truth files and values created/modified by running `solution/solve.sh` inside the sandbox.\n"
             "Emit `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks for:\n"

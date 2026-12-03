@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from tasksmith.gate import LocalSubprocessBackend, run_five_control_gate, scrub_git_and_normalize_mtimes
+from tasksmith.operator_loader import load_operator_pack
 from tasksmith.track1 import discover_coupled_subgraph, evolve_track1_bundle
 from tasksmith.track2 import evolve_track2_bundle
 
@@ -349,6 +350,9 @@ def test_track2_solution_first_executes_sandbox_before_test_alignment(tmp_path: 
     assert meta["solution_first_observed"] is True
     assert meta["solution_idempotent"] is True
     # Confirm Step 3 prompt actually received the observed `2000` / `1800` ground-truth numbers from Step 2!
+    constraints = load_operator_pack("track2", "tighten_graded_constraint").prompt_text.strip()
+    for call in mock_llm.calls[:2]:
+        assert constraints in call["messages"][0]["content"]
     step3_user_msg = mock_llm.calls[1]["messages"][1]["content"]
     assert "2000" in step3_user_msg and "1800" in step3_user_msg
 
