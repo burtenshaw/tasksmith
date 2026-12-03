@@ -74,10 +74,20 @@ whose receipt has no artifact reference.
 Large workbook or terminal reads can fill the context window before the agent writes its answer.
 Calibration runners can call `fit_tool_observations` at the model request boundary. Supply an
 async token counter that renders the full chat request with the serving model's tokenizer,
-chat template and tool definitions. Pass the same generation limit the model will use.
+chat template and tool definitions. If a harness rewrites messages before sending them,
+pass its prepared wire representation to the token counter. Pass the same generation limit
+the model will use.
 
 ```python
 from tasksmith.context_budget import fit_tool_observations
+from tasksmith.vllm_context import render_vllm_prompt
+
+# engine_client is an async HTTP client with its base URL set to the engine root.
+async def count_served_prompt_tokens(candidate):
+    rendered = await render_vllm_prompt(
+        engine_client.post, candidate, context_window=context_window
+    )
+    return rendered.count
 
 view = await fit_tool_observations(
     request,
@@ -93,6 +103,11 @@ visible reminder to reread a bounded range. It preserves the other messages, too
 and non-text blocks. Record `view.changed_message_indices` and the original and final prompt
 token counts with the draw. A false `view.fits` means the remaining content and generation
 allowance exceed the window and the runner must handle the context limit explicitly.
+
+The vLLM adapter uses the chat-completions render endpoint. It includes the serving
+parser and chat-template defaults in the count, including for requests with tool calls.
+Start the vLLM generation server with `--enable-scale-out` to enable that endpoint on
+the [tested vLLM revision](https://github.com/vllm-project/vllm/blob/b976fff86af82c559b19aa676f52ea193eb0c188/vllm/entrypoints/scale_out/factories.py#L81-L103).
 
 ## Agent Skill
 
