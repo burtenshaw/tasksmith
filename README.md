@@ -54,6 +54,18 @@ tasksmith rank ./candidates.jsonl --top-k 20
 tasksmith calibrate --attempts ./attempts.jsonl
 ```
 
+For behavioral calibration, the rollout producer should record `verified_grade`
+as 0 or 1 after binding the verifier result to the task and learner submission.
+Record token-capture eligibility in `trace_valid` and any capture failure in
+`trace_error`. A graded attempt still counts when its trace is unusable for
+training. Store the learner submission before the sandbox closes, and include
+its location and SHA-256 digest in the `solution` object (`ref`, `sha256`).
+
+Use `tasksmith calibrate --attempts attempts.jsonl --solutions-output solutions.jsonl`
+to index correct submissions across every observed slot, including draws outside
+the replayed screen. An entry with `solution: null` identifies a known solve
+whose receipt has no artifact reference.
+
 ## Agent Skill
 
 See [`skills/tasksmith/SKILL.md`](skills/tasksmith/SKILL.md) for procedural agent instructions.

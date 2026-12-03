@@ -211,3 +211,44 @@ def test_online_receipt_identity_and_incomplete_parent_comparison() -> None:
     assert summary.all_fail_count == 1
     assert summary.directional_hardening_rate is None and summary.records[0].delta_pass_rate is None
     assert evaluate_k2_screen_efficiency({"missing": []})["mixed_recall"] is None
+
+
+def test_behavioral_grades_and_solution_index_survive_capture_rejection(tmp_path: Path) -> None:
+    solution = {"ref": "private/output.tar.gz", "sha256": "a" * 64}
+    # The archived easy task was dropped at the screen. Its later solved slot still belongs in the index.
+    rows = [
+        {"task_id": "easy", "slot": slot, "verified_grade": 1, "trace_error": "tokens unavailable",
+         "solution": solution if slot == 2 else None}
+        for slot in range(3)
+    ] + [
+        {"task_id": "mixed", "slot": 0, "verified_grade": 0, "trace_error": "tokens unavailable"},
+        {"task_id": "mixed", "slot": 1, "verified_grade": 1, "trace_valid": False, "solution": solution},
+        {"task_id": "mixed", "slot": 2, "verified_grade": 1, "trace_valid": True, "turns": 9},
+        {"task_id": "ungraded", "slot": 0, "valid": False, "solved": True, "error": "verifier missing"},
+    ]
+    attempts, report, index = (tmp_path / name for name in ("in.jsonl", "out.json", "solutions.jsonl"))
+    attempts.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    cli_main(["calibrate", "--attempts", str(attempts), "--k-full", "3", "--output", str(report),
+              "--solutions-output", str(index)])
+    data = json.loads(report.read_text())
+    records = {row["task_id"]: row for row in data["summary"]["records"]}
+    mixed = records["mixed"]
+    assert (mixed["total_valid"], mixed["total_solved"], mixed["outcome"]) == (3, 2, "mixed")
+    assert (mixed["graded_with_valid_trace"], mixed["graded_with_rejected_trace"]) == (1, 2)
+    assert (mixed["mean_turns"], mixed["mean_tokens"]) == (9, None)
+    assert records["easy"]["promoted_to_k8"] is False
+    kept = {(r["task_id"], r["slot"]): r for r in map(json.loads, index.read_text().splitlines())}
+    assert set(kept) == {("easy", 0), ("easy", 1), ("easy", 2), ("mixed", 1), ("mixed", 2)}
+    assert kept["easy", 2]["solution"] == kept["mixed", 1]["solution"] == solution
+    assert kept["easy", 0]["solution"] is None and kept["easy", 0]["trace_valid"] is False
+    assert data["k2_screen_efficiency"]["valid_rollouts"] == 6
+
+
+@pytest.mark.parametrize("fields", [
+    {"verified_grade": True}, {"verified_grade": 2}, {"verified_grade": 1, "error": "verifier failed"},
+    {"verified_grade": 1, "reward": 0}, {"verified_grade": 0, "solved": True},
+    {"verified_grade": 1, "trace_valid": True, "trace_error": "tokens unavailable"},
+])
+def test_malformed_grade_receipts(fields: dict) -> None:
+    with pytest.raises(ValueError):
+        RolloutAttempt(task_id="sample", slot=0, **fields)

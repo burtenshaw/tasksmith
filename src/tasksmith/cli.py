@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from tasksmith.calibrate import evaluate_k2_screen_efficiency, run_two_stage_calibration
@@ -222,6 +223,19 @@ def _cmd_rank(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_solution_index(path: Path, slots: dict[str, dict[int, RolloutAttempt]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as temp:
+        staged = Path(temp) / "solutions.jsonl"
+        with staged.open("w", encoding="utf-8") as index:
+            for tid in sorted(slots):
+                for _, attempt in sorted(slots[tid].items()):
+                    if attempt.valid and attempt.solved:
+                        fields = {"task_id", "slot", "reward", "trace_valid", "solution"}
+                        index.write(attempt.model_dump_json(include=fields) + "\n")
+        staged.replace(path)
+
+
 def _cmd_calibrate(args: argparse.Namespace) -> int:
     """Replay or evaluate K=2 -> K=8 calibration over an attempts JSONL file."""
     from tasksmith.calibrate import index_rollout_slots
@@ -264,6 +278,13 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     observed = sum(a.slot in slots[tid] for tid, attempts in replayed.items() for a in attempts)
     summary = summary.model_copy(update={"rollouts_executed": observed})
     payload = {"summary": summary.model_dump(), "k2_screen_efficiency": efficiency}
+    if args.solutions_output:
+        solution_path = Path(args.solutions_output)
+        if solution_path.resolve() == attempts_path.resolve() or (
+            args.output and solution_path.resolve() == Path(args.output).resolve()
+        ):
+            raise ValueError("Use a separate file for the solution index")
+        _write_solution_index(solution_path, slots)
     out_txt = json.dumps(payload, indent=2) + "\n"
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
@@ -343,6 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 5. calibrate
     p_cal = sub.add_parser("calibrate", help="Run sequential K=2 -> K=8 calibration over rollout attempts")
     p_cal.add_argument("--attempts", required=True, help="JSONL file of RolloutAttempt records")
+    p_cal.add_argument("--solutions-output", help="Write an index of all observed correct solutions to JSONL")
     p_cal.add_argument("--k-screen", type=int, default=2)
     p_cal.add_argument("--k-full", type=int, default=8)
     p_cal.add_argument("--promote-budget", type=int, default=None)

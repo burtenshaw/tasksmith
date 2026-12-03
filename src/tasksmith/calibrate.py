@@ -58,7 +58,7 @@ def index_rollout_slots(task_id: str, attempts: Sequence[RolloutAttempt]) -> dic
 
 
 def _mean_metric(attempts: Sequence[RolloutAttempt], attr: str) -> float | None:
-    vals = [float(getattr(a, attr)) for a in attempts if a.valid]
+    vals = [float(value) for a in attempts if a.valid and (value := getattr(a, attr)) is not None]
     return round(sum(vals) / len(vals), 2) if vals else None
 
 
@@ -199,6 +199,8 @@ def run_two_stage_calibration(
                 k2_pass_rate=k2_r,
                 total_valid=tot_v,
                 total_solved=tot_s,
+                graded_with_valid_trace=sum(a.valid and a.trace_valid is True for a in atts),
+                graded_with_rejected_trace=sum(a.valid and a.trace_valid is False for a in atts),
                 pass_rate=pr,
                 outcome=outcome,
                 mean_turns=_mean_metric(atts, "turns"),

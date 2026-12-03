@@ -19,6 +19,7 @@ from tasksmith.models import (
     SeedEnvelope,
     SeedKind,
     SiblingCandidate,
+    SolutionArtifact,
     StructuralFeatures,
     TrackKind,
 )
@@ -39,6 +40,7 @@ __all__ = [
     "SeedEnvelope",
     "SeedKind",
     "SiblingCandidate",
+    "SolutionArtifact",
     "StructuralFeatures",
     "TrackKind",
 ]

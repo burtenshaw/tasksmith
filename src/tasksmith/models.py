@@ -256,6 +256,13 @@ class RankedCandidate(StrictModel):
     features: StructuralFeatures
 
 
+class SolutionArtifact(StrictModel):
+    """Location and digest of the learner submission used by the verifier."""
+
+    ref: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class RolloutAttempt(StrictModel):
     task_id: str
     slot: int = Field(ge=0)
@@ -263,11 +270,38 @@ class RolloutAttempt(StrictModel):
     reward: float | None = None
     solved: bool = False
     valid: bool = True
-    turns: int = Field(default=0, ge=0)
-    tool_calls: int = Field(default=0, ge=0)
-    generated_tokens: int = Field(default=0, ge=0)
+    verified_grade: int | None = Field(default=None, strict=True, ge=0, le=1)
+    trace_valid: bool | None = None
+    trace_error: str | None = None
+    solution: SolutionArtifact | None = None
+    turns: int | None = Field(default=0, ge=0)
+    tool_calls: int | None = Field(default=0, ge=0)
+    generated_tokens: int | None = Field(default=0, ge=0)
     elapsed_sec: float = Field(default=0.0, ge=0.0)
     error: str | None = None
+
+    @model_validator(mode="after")
+    def apply_verified_grade(self) -> RolloutAttempt:
+        if self.trace_error:
+            if self.trace_valid is True:
+                raise ValueError("A rejected training trace cannot be marked valid")
+            self.trace_valid = False
+        if self.verified_grade is None:
+            return self
+        if self.error or not self.valid:
+            raise ValueError("A verified grade requires a valid verifier result. Use trace_error for capture failures.")
+        if self.reward is not None and self.reward != self.verified_grade:
+            raise ValueError("Reward disagrees with verified_grade")
+        solved = self.verified_grade == 1
+        if "solved" in self.model_fields_set and self.solved != solved:
+            raise ValueError("Solved flag disagrees with verified_grade")
+        self.reward = float(self.verified_grade)
+        self.solved = solved
+        # A verifier can grade a submission even when capture supplied no counters.
+        for field in ("turns", "tool_calls", "generated_tokens"):
+            if field not in self.model_fields_set:
+                setattr(self, field, None)
+        return self
 
 
 class CalibrationTaskRecord(StrictModel):
@@ -281,6 +315,8 @@ class CalibrationTaskRecord(StrictModel):
     k2_pass_rate: float | None = None
     total_valid: int = 0
     total_solved: int = 0
+    graded_with_valid_trace: int = 0
+    graded_with_rejected_trace: int = 0
     pass_rate: float | None = None
     outcome: CanonicalRolloutOutcome = "insufficient"
     mean_turns: float | None = None
