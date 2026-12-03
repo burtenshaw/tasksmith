@@ -69,6 +69,31 @@ to index correct submissions across every observed slot, including draws outside
 the replayed screen. An entry with `solution: null` identifies a known solve
 whose receipt has no artifact reference.
 
+### Keeping tool output within the model's context window
+
+Large workbook or terminal reads can fill the context window before the agent writes its answer.
+Calibration runners can call `fit_tool_observations` at the model request boundary. Supply an
+async token counter that renders the full chat request with the serving model's tokenizer,
+chat template and tool definitions. Pass the same generation limit the model will use.
+
+```python
+from tasksmith.context_budget import fit_tool_observations
+
+view = await fit_tool_observations(
+    request,
+    count_tokens=count_served_prompt_tokens,
+    context_window=context_window,
+    generation_tokens=generation_tokens,
+)
+```
+
+When `view.fits` is true, forward and capture `view.request`. A request that already fits
+passes through unchanged. If a request would overflow, the helper shortens tool text with a
+visible reminder to reread a bounded range. It preserves the other messages, tool call IDs
+and non-text blocks. Record `view.changed_message_indices` and the original and final prompt
+token counts with the draw. A false `view.fits` means the remaining content and generation
+allowance exceed the window and the runner must handle the context limit explicitly.
+
 ## Agent Skill
 
 See [`skills/tasksmith/SKILL.md`](skills/tasksmith/SKILL.md) for procedural agent instructions.
