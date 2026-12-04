@@ -18,6 +18,9 @@ DEFAULT_HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
 DEFAULT_AUTHOR_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 DEFAULT_REVIEWER_MODEL = "zai-org/GLM-5.3"
 DEFAULT_REVIEWER_FALLBACK = "moonshotai/Kimi-K3.1-Pro"
+DEFAULT_QUALIFY_MODEL = "Qwen/Qwen3-32B"
+DEFAULT_QWEN4_MODEL = DEFAULT_QUALIFY_MODEL
+DEFAULT_QWEN4_MAX_TOKENS = 24576
 
 _SECRET_RE = re.compile(
     r"hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}"
@@ -237,6 +240,102 @@ class RouterLLMClient:
                     )
                 last_err = RuntimeError(f"LLM Router HTTP {exc.code} for {model}: {err_body}")
                 if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    time.sleep(min(2.5 * attempt, 10.0))
+                    continue
+                raise last_err from None
+            except Exception as exc:
+                safe_msg = redact_secrets(f"{type(exc).__name__}: {exc}")
+                last_err = RuntimeError(f"LLM Router call failed for {model}: {safe_msg}")
+                if attempt < self.max_retries:
+                    time.sleep(min(2.5 * attempt, 10.0))
+                    continue
+                raise last_err from None
+
+        assert last_err is not None
+        raise last_err
+
+    def complete_turn(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int = DEFAULT_QWEN4_MAX_TOKENS,
+        temperature: float = 0.7,
+        timeout: float | None = None,
+        extra_body: dict[str, Any] | None = None,
+        trajectory: TrajectoryLogger | None = None,
+        stage_label: str = "agent_turn",
+    ) -> dict[str, Any]:
+        """Execute one OpenAI-compatible chat turn supporting tool_calls (vLLM or HF Inference Router)."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if extra_body:
+            payload.update(extra_body)
+
+        raw_body = json.dumps(payload).encode("utf-8")
+        req_timeout = timeout if timeout is not None else self.default_timeout
+        last_err: Exception | None = None
+
+        for attempt in range(1, self.max_retries + 1):
+            req = urllib.request.Request(
+                self.endpoint_url,
+                data=raw_body,
+                headers={
+                    "Authorization": f"Bearer {self._token}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            t0 = time.perf_counter()
+            try:
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                elapsed = round(time.perf_counter() - t0, 3)
+                choices = data.get("choices") or []
+                if not choices:
+                    raise RuntimeError(f"Empty choices returned by {model}")
+                msg = choices[0].get("message") or {}
+                content = msg.get("content")
+                tool_calls = msg.get("tool_calls") or []
+                finish_reason = choices[0].get("finish_reason")
+                result = {
+                    "model": model,
+                    "message": msg,
+                    "content": "" if content is None else str(content),
+                    "tool_calls": tool_calls,
+                    "finish_reason": finish_reason,
+                    "usage": data.get("usage") or {},
+                    "elapsed_sec": elapsed,
+                }
+                if trajectory is not None:
+                    trajectory.log(
+                        stage_label,
+                        {
+                            "model": model,
+                            "finish_reason": finish_reason,
+                            "tool_call_count": len(tool_calls),
+                            "usage": result["usage"],
+                            "elapsed_sec": elapsed,
+                        },
+                    )
+                return result
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                with contextlib.suppress(Exception):
+                    err_body = redact_secrets(exc.read().decode("utf-8", errors="replace")[:500])
+                last_err = RuntimeError(f"LLM Router HTTP {exc.code} for {model}: {err_body}")
+                if (
+                    exc.code in (408, 409, 425, 429, 500, 502, 503, 504)
+                    and attempt < self.max_retries
+                ):
                     time.sleep(min(2.5 * attempt, 10.0))
                     continue
                 raise last_err from None

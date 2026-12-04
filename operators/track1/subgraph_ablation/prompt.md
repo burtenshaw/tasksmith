@@ -13,6 +13,7 @@ Single-hunk PR patches often test only a localized 3-line edit (`8/8` base-model
    - Keep `instruction.md` strictly **90 to 165 words** (hard gate: `80..180` words) in natural colleague-handoff prose.
    - Omit internal module paths (e.g., `pkg/engine/grouping.py`) and internal call chains (`parse() -> _group() -> _emit()`) discoverable in `/workspace/`.
    - Place concrete reproduction cases, edge-case specifications, and input/output contracts for the ENTIRE ablated subgraph into `/workspace/context/` so **100% of tested behaviors** are unambiguously specified without hidden requirements.
+   - **I/O-Only Context Rule (No Pseudocode):** `/workspace/context/*` may include ONLY public signatures, raw reproduction payloads/tracebacks, concrete I/O vectors, invariants, and exception types. NEVER include step-by-step implementation algorithms, numbered control-flow recipes, internal helper delegation recipes, or root-cause hints (`Algorithm for ...`, `Root cause hint:`, `Implementation steps:`, `Step-by-step recipe:`).
 
 3. **Behavioral Counterexample & Valid Alternative Probes:**
    - `probes/known_wrong.sh` must install a syntax-valid partial or buggy implementation (e.g., fixing only one half of the coupled subgraph) that FAILS the verifier (`reward == 0`).

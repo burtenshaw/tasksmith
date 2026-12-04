@@ -34,9 +34,11 @@ import threading
 import time
 import tomllib
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
+from tasksmith.inspectors import INSPECTABLE_BINARY_SUFFIXES, inspect_artifact
 from tasksmith.llm import (
     DEFAULT_AUTHOR_MODEL,
     DEFAULT_REVIEWER_FALLBACK,
@@ -48,10 +50,31 @@ from tasksmith.llm import (
 )
 from tasksmith.models import ControlTrialReceipt, GateReceipt, HoldoutScreenResult, ParityVerdict
 from tasksmith.partition import audit_information_partition
+from tasksmith.runtime_guard import REMOTE_INVENTORY_PY, canonical_tree_inventory
 from tasksmith.seed import HoldoutScreener, compute_bundle_sha256
 
 NORMALIZED_MTIME_EPOCH = 1767225600  # 2026-01-01T00:00:00Z
 NORMALIZED_MTIME_ISO = "2026-01-01T00:00:00Z"
+
+_HARNESS_DOTDIRS = (".pi", ".pi-agent", ".opencode", ".claude", ".codex")
+_PRIVATE_PATH_REF_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:solution|tests)(?:\b|/)")
+_STUB_WINDOW_SOURCE_SUFFIXES = frozenset(
+    {".py", ".go", ".rs", ".ts", ".tsx", ".js", ".jsx", ".c", ".cc", ".cpp", ".h", ".hpp", ".java"}
+)
+_BRITTLE_FORMULA_TOKENS = frozenset(
+    {
+        "events",
+        "policy",
+        "results",
+        "sumifs",
+        "sumproduct",
+        "roundup",
+        "vlookup",
+        "xlookup",
+        "index(",
+        "match(",
+    }
+)
 
 _PINNED_DIGEST_RE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
 _PINNED_FROM_RE = re.compile(
@@ -159,6 +182,9 @@ def _main(argv: list[str]) -> int:
     print(f"=== {tot - fails} passed, {fails} failed ===")
     return 0 if fails == 0 and tot > 0 else 1
 
+
+main = _main
+
 if __name__ == "__main__":
     raise SystemExit(_main(sys.argv[1:]))
 '''
@@ -193,8 +219,61 @@ def scrub_git_and_normalize_mtimes(bundle_dir: Path) -> None:
             os.utime(p, (NORMALIZED_MTIME_EPOCH, NORMALIZED_MTIME_EPOCH))
 
 
+def compute_workspace_manifest_sha256(workspace_dir: Path) -> str:
+    """Compute a deterministic SHA-256 digest over starter workspace files (excluding Dockerfile/caches)."""
+    import hashlib
+
+    h = hashlib.sha256()
+    if not workspace_dir.is_dir():
+        return h.hexdigest()
+    for path in sorted(p for p in workspace_dir.rglob("*") if p.is_file()):
+        if (
+            "__pycache__" in path.parts
+            or ".git" in path.parts
+            or path.suffix == ".pyc"
+            or path.name == "Dockerfile"
+        ):
+            continue
+        rel = path.relative_to(workspace_dir).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(path.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def compute_spec_test_sha256(bundle_dir: Path) -> str:
+    """Compute a deterministic digest over `instruction.md`, `/workspace/`, and `tests/` (excluding `solution/` & `probes/`).
+
+    Used to cache blind cross-family parity verdicts across `solution/`-only or probe-only repairs.
+    """
+    import hashlib
+
+    h = hashlib.sha256()
+    inst = bundle_dir / "instruction.md"
+    if inst.is_file():
+        h.update(b"instruction.md\0")
+        h.update(inst.read_bytes())
+        h.update(b"\0")
+    ws_dir = resolve_bundle_workspace_dir(bundle_dir)
+    h.update(b"workspace\0")
+    h.update(compute_workspace_manifest_sha256(ws_dir).encode("ascii"))
+    h.update(b"\0")
+    tests_dir = bundle_dir / "tests"
+    if tests_dir.is_dir():
+        for path in sorted(p for p in tests_dir.rglob("*") if p.is_file()):
+            if "__pycache__" in path.parts or ".git" in path.parts or path.suffix == ".pyc":
+                continue
+            rel = path.relative_to(bundle_dir).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(path.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
 def check_behavioral_pytest_ast(py_source: str) -> list[str]:
-    """Reject verifiers that inspect implementation source text via `inspect.getsource` or `__file__`."""
+    """Reject verifiers that inspect implementation source text or brittle formula-text substrings."""
     try:
         tree = ast.parse(py_source)
     except SyntaxError as exc:
@@ -213,6 +292,44 @@ def check_behavioral_pytest_ast(py_source: str) -> list[str]:
                 issues.append(
                     f"Verifier calls forbidden `{attr}` source inspection at line {node.lineno}"
                 )
+            # Flag reading mutable workspace `.py` source files as raw text inside verifiers
+            if attr in {"read_text", "open"}:
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Constant)
+                        and isinstance(sub.value, str)
+                        and sub.value.startswith("/workspace/")
+                        and sub.value.endswith(".py")
+                    ):
+                        issues.append(
+                            f"Verifier reads mutable workspace Python source `{sub.value}` at line {node.lineno}; assert behavior instead"
+                        )
+        elif isinstance(node, ast.Assert):
+            for sub in ast.walk(node.test):
+                if (
+                    isinstance(sub, ast.Compare)
+                    and len(sub.ops) == 1
+                    and isinstance(sub.ops[0], ast.In)
+                    and isinstance(sub.left, ast.Constant)
+                    and isinstance(sub.left.value, str)
+                    and sub.left.value.strip().lower() in _BRITTLE_FORMULA_TOKENS
+                ):
+                    rhs_names = [
+                        n.id.lower()
+                        for n in ast.walk(sub.comparators[0])
+                        if isinstance(n, ast.Name)
+                    ] + [
+                        n.attr.lower()
+                        for n in ast.walk(sub.comparators[0])
+                        if isinstance(n, ast.Attribute)
+                    ]
+                    if any(
+                        tok in rhs_names
+                        for tok in ("v", "val", "value", "formula", "cell", "expr", "f")
+                    ):
+                        issues.append(
+                            f"Brittle formula-text substring assertion `{sub.left.value!r} in ...` at line {node.lineno}; verify recalculated values instead"
+                        )
     return issues
 
 
@@ -264,6 +381,24 @@ def run_static_hygiene_checks(
     if not pinned or not _PINNED_DIGEST_RE.match(pinned):
         issues.append(f"Bundle lacks sha256-pinned container image (got {pinned!r})")
 
+    # Catch Harbor prebuilt-image workspace shadowing: a root `environment/Dockerfile` paired
+    # with flattened mutated files and a `[environment].docker_image` causes Harbor to skip upload.
+    toml_path = bundle_dir / "task.toml"
+    if toml_path.is_file():
+        td = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        env_img = (td.get("environment") or {}).get("docker_image")
+        env_root = bundle_dir / "environment"
+        if (
+            env_img
+            and (env_root / "Dockerfile").is_file()
+            and not (env_root / "source").is_dir()
+            and not (env_root / "workspace").is_dir()
+            and any(p.name != "Dockerfile" for p in env_root.iterdir())
+        ):
+            issues.append(
+                "Prebuilt docker_image bundle retains environment/Dockerfile alongside loose workspace files (causes Harbor to skip workspace upload)"
+            )
+
     # Scrubbed .git check
     git_leaks = [p.relative_to(bundle_dir).as_posix() for p in bundle_dir.rglob(".git")]
     if git_leaks:
@@ -298,6 +433,22 @@ def run_static_hygiene_checks(
         issues.extend(
             check_behavioral_pytest_ast(test_py.read_text(encoding="utf-8", errors="ignore"))
         )
+
+    valid_alt_sh = bundle_dir / "probes" / "valid_alternative.sh"
+    if valid_alt_sh.is_file():
+        alt_lines = valid_alt_sh.read_text(encoding="utf-8", errors="ignore").splitlines()
+        bad_refs: list[str] = []
+        for idx, raw_line in enumerate(alt_lines, 1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            code_part = raw_line.split("#", 1)[0]
+            if _PRIVATE_PATH_REF_RE.search(code_part):
+                bad_refs.append(f"line {idx}: {stripped[:80]}")
+        if bad_refs:
+            issues.append(
+                f"probes/valid_alternative.sh references forbidden /solution or /tests paths: {bad_refs[:3]}"
+            )
 
     holdout_res = (
         screener.screen_bundle(bundle_dir)
@@ -400,7 +551,7 @@ def _blind_verifier_evidence(tests_dir: Path) -> list[str]:
 
     contract = None
     for path in sorted(tests_dir.iterdir()):
-        if path.suffix in {".py", ".sh", ".json"} and path.is_file():
+        if path.suffix in {".py", ".sh", ".json", ".v", ".sv"} and path.is_file():
             body = read(path)
             if path.name == "contract.json":
                 contract = json.loads(body)
@@ -494,16 +645,70 @@ _WORKSPACE_TEXT_SUFFIXES = {
 }
 
 
-def _blind_workspace_evidence(workspace: Path) -> tuple[list[str], list[str]]:
+_FULL_SPEC_TEXT_SUFFIXES = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".rst"})
+
+
+def _extract_instruction_identifiers(instruction: str) -> set[str]:
+    """Extract backticked or qualified public identifiers from `instruction.md` for stub-window matching."""
+    idents: set[str] = set()
+    for m in re.finditer(r"`([A-Za-z_][A-Za-z0-9_.]*(?:\(\))?)`", instruction or ""):
+        token = m.group(1).rstrip("()")
+        short = token.rsplit(".", 1)[-1]
+        if len(short) >= 4 and not short.startswith("_"):
+            idents.add(short)
+    return idents
+
+
+def _extract_stub_windows(
+    text: str, *, identifiers: set[str], max_windows: int = 4, max_chars: int = 3500
+) -> str | None:
+    """Extract bounded `[-15, +23]` line windows around ablation stubs or instruction identifiers."""
+    lines = text.splitlines()
+    hit_lines: list[int] = []
+    for idx, line in enumerate(lines):
+        if "Subgraph reconstruction required:" in line or (
+            identifiers
+            and any(
+                re.search(rf"\b(?:def|class|func|fn|function)\s+{re.escape(ident)}\b", line)
+                for ident in identifiers
+            )
+        ):
+            hit_lines.append(idx)
+    if not hit_lines:
+        return None
+
+    merged: list[tuple[int, int]] = []
+    for ln in hit_lines:
+        lo = max(0, ln - 15)
+        hi = min(len(lines), ln + 24)
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+        if len(merged) >= max_windows:
+            break
+
+    chunks = [f"# lines {lo + 1}..{hi}\n" + "\n".join(lines[lo:hi]) for lo, hi in merged]
+    out = "\n...\n".join(chunks)
+    if len(out) > max_chars:
+        return out[:max_chars] + "\n[window truncated]"
+    return out
+
+
+def _blind_workspace_evidence(
+    workspace: Path, *, instruction: str = ""
+) -> tuple[list[str], list[str]]:
     manifest: list[str] = []
     context: list[str] = []
     previews: list[str] = []
+    stub_windows: list[str] = []
     remaining = _MAX_WORKSPACE_CONTEXT_CHARS
+    inst_idents = _extract_instruction_identifiers(instruction)
     files = sorted(
         workspace.rglob("*"),
         key=lambda p: (
             p.relative_to(workspace).parts[0] not in {"context", "config", "inputs"},
-            p.suffix not in {".md", ".json", ".txt", ".yaml", ".yml", ".toml"},
+            p.suffix not in {".md", ".json", ".txt", ".yaml", ".yml", ".toml", ".xlsx"},
             p,
         ),
     )
@@ -518,26 +723,55 @@ def _blind_workspace_evidence(workspace: Path) -> tuple[list[str], list[str]]:
         rel = path.relative_to(workspace).as_posix()
         size = path.stat().st_size
         manifest.append(f"{rel} ({size} bytes)")
-        if path.suffix.lower() not in _WORKSPACE_TEXT_SUFFIXES:
+        suf = path.suffix.lower()
+        if suf in INSPECTABLE_BINARY_SUFFIXES:
+            if not path.resolve().is_relative_to(workspace):
+                raise ValueError(f"Workspace evidence points outside the learner workspace: {rel}")
+            preview = inspect_artifact(path, max_chars=8000)
+            if preview:
+                previews.append(f"### /workspace/{rel} (structured preview)\n```\n{preview}\n```")
+            continue
+        if suf not in _WORKSPACE_TEXT_SUFFIXES and suf not in _STUB_WINDOW_SOURCE_SUFFIXES:
             continue
         is_context = rel.startswith("context/")
-        if not is_context and (len(previews) >= 16 or size > 16000):
-            continue
+        is_spec_doc = rel.startswith(("inputs/", "config/")) and suf in _FULL_SPEC_TEXT_SUFFIXES
         if not path.resolve().is_relative_to(workspace):
             raise ValueError(f"Workspace evidence points outside the learner workspace: {rel}")
-        with path.open(encoding="utf-8", errors="strict" if is_context else "replace") as file:
-            body = file.read(remaining + 1 if is_context else 3501)
+        if not is_context and not is_spec_doc and (len(previews) >= 16 or size > 16000):
+            # Large or overflow source modules still get bounded [-15, +23] windows around ablation stubs or public identifiers.
+            if suf in _STUB_WINDOW_SOURCE_SUFFIXES and size <= 512_000 and len(stub_windows) < 8:
+                with contextlib.suppress(OSError):
+                    win = _extract_stub_windows(
+                        path.read_text(encoding="utf-8", errors="replace"),
+                        identifiers=inst_idents,
+                    )
+                    if win:
+                        stub_windows.append(
+                            f"### /workspace/{rel} (stub/identifier windows)\n```\n{win}\n```"
+                        )
+            continue
         if is_context:
+            with path.open(encoding="utf-8", errors="strict") as file:
+                body = file.read(remaining + 1)
             remaining -= len(body)
             if remaining < 0:
                 raise ValueError(
                     f"Complete learner context exceeds {_MAX_WORKSPACE_CONTEXT_CHARS} characters at {rel}"
                 )
             context.append(f"### /workspace/{rel}\n```\n{body}\n```")
+        elif is_spec_doc:
+            read_cap = min(max(remaining, 3500), 16000)
+            with path.open(encoding="utf-8", errors="replace") as file:
+                body = file.read(read_cap + 1)
+            remaining = max(0, remaining - min(len(body), read_cap))
+            suffix = "\n[preview truncated]" if len(body) > read_cap else ""
+            context.append(f"### /workspace/{rel}\n```\n{body[:read_cap]}\n```{suffix}")
         else:
+            with path.open(encoding="utf-8", errors="replace") as file:
+                body = file.read(3501)
             suffix = "\n[preview truncated]" if len(body) > 3500 else ""
             previews.append(f"### /workspace/{rel}\n```\n{body[:3500]}\n```{suffix}")
-    return manifest, context + previews
+    return manifest, context + stub_windows + previews
 
 
 def run_blind_parity_judge(
@@ -557,7 +791,8 @@ def run_blind_parity_judge(
     instruction = (bundle_dir / "instruction.md").read_text(encoding="utf-8")
     try:
         ws_manifest, ws_snippets = _blind_workspace_evidence(
-            resolve_bundle_workspace_dir(bundle_dir.resolve())
+            resolve_bundle_workspace_dir(bundle_dir.resolve()),
+            instruction=instruction,
         )
         test_blobs = _blind_verifier_evidence(bundle_dir.resolve() / "tests")
     except (OSError, ValueError, SyntaxError, TypeError, RecursionError) as exc:
@@ -780,6 +1015,58 @@ def local_shell_environment(
     return bash, env
 
 
+def stage_declared_artifacts(ws_src: Path, agent_ws: Path, ver_ws: Path, bundle_dir: Path) -> None:
+    """Populate `ver_ws` with clean starter `ws_src` and overlay ONLY declared `[[artifacts]]` from `agent_ws`.
+
+    Matches separate-verifier artifact transfer in `HFSandboxBackend` (defaulting to `/workspace`
+    when `[[artifacts]]` is absent from `task.toml`).
+    """
+    ver_ws.mkdir(parents=True, exist_ok=True)
+    ignore_fn = shutil.ignore_patterns(
+        *_HARNESS_DOTDIRS, "Dockerfile", "__pycache__", "*.pyc", ".pytest_cache", ".git"
+    )
+    if ws_src.is_dir():
+        shutil.copytree(ws_src, ver_ws, dirs_exist_ok=True, ignore=ignore_fn, symlinks=True)
+
+    toml_path = bundle_dir / "task.toml"
+    artifact_sources: list[str] = []
+    if toml_path.is_file():
+        with contextlib.suppress(OSError, tomllib.TOMLDecodeError):
+            td = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            for a in td.get("artifacts") or []:
+                if isinstance(a, dict) and a.get("source"):
+                    artifact_sources.append(str(a["source"]).strip())
+    if not artifact_sources:
+        artifact_sources = ["/workspace"]
+
+    for src_spec in artifact_sources:
+        norm = src_spec.rstrip("/") or "/"
+        if norm == "/workspace":
+            shutil.rmtree(ver_ws)
+            shutil.copytree(agent_ws, ver_ws, ignore=ignore_fn, symlinks=True)
+            continue
+        if not norm.startswith("/workspace/"):
+            continue
+        rel = norm.removeprefix("/workspace/")
+        src_path = (agent_ws / rel).resolve()
+        dst_path = (ver_ws / rel).resolve()
+        if not src_path.is_relative_to(agent_ws.resolve()) or not dst_path.is_relative_to(
+            ver_ws.resolve()
+        ):
+            continue
+        if not (src_path.is_dir() or src_path.is_file()):
+            continue
+        if dst_path.is_dir():
+            shutil.rmtree(dst_path)
+        elif dst_path.exists() or dst_path.is_symlink():
+            dst_path.unlink()
+        if src_path.is_dir():
+            shutil.copytree(src_path, dst_path, ignore=ignore_fn, symlinks=True)
+        elif src_path.is_file():
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_path, dst_path)
+
+
 class LocalSubprocessBackend:
     """Fast separate-directory local subprocess backend for synthetic/public unit testing."""
 
@@ -854,8 +1141,9 @@ class LocalSubprocessBackend:
                         diagnostic=f"Agent script rc={proc_a.returncode}: {proc_a.stderr[-400:]}",
                     )
 
-            # Separate verifier stage: copy ONLY /workspace from agent -> fresh verifier dir (no /solution!)
-            shutil.copytree(agent_ws, ver_ws)
+            # Separate verifier stage: start from clean starter workspace and overlay ONLY declared `[[artifacts]]`
+            # from `agent_ws` (no `/solution`, matching `HFSandboxBackend` separate-verifier isolation).
+            stage_declared_artifacts(ws_src, agent_ws, ver_ws, bundle_dir)
             shutil.copytree(bundle_dir / "tests", ver_tests)
             for tf in ver_tests.rglob("*"):
                 if tf.is_file() and tf.suffix in {".py", ".sh", ".json"}:
@@ -901,9 +1189,11 @@ class LocalSubprocessBackend:
             exec_n, fail_n, beh_ok = _parse_executed_and_failed_tests(
                 junit_txt, det_txt, res_txt, (proc_v.stdout or "") + "\n" + (proc_v.stderr or "")
             )
+            noop_ok = (fail_n >= 1) if control_name == "noop" else True
             passed = (
                 actual == expected_reward
                 and exec_n >= 1
+                and noop_ok
                 and (beh_ok if control_name == "known_wrong_probe" else True)
             )
             return ControlTrialReceipt(
@@ -947,12 +1237,14 @@ class HFSandboxBackend:
         flavor: str = "cpu-basic",
         max_concurrent_sandboxes: int = 3,
         label_prefix: str = "tasksmith_gate",
+        expected_workspace_tree_sha256: Mapping[str, str] | None = None,
     ) -> None:
         self._token = sandbox_token
         self.namespace = namespace or os.environ.get("HF_NAMESPACE") or None
         self.flavor = flavor
         self.semaphore = threading.Semaphore(max(1, max_concurrent_sandboxes))
         self.label_prefix = label_prefix
+        self.expected_workspace_tree_sha256 = dict(expected_workspace_tree_sha256 or {})
 
     def _create_sandbox_with_retry(self, image: str, network_policy: Any, label: str) -> Any:
         from huggingface_hub import Sandbox
@@ -972,6 +1264,7 @@ class HFSandboxBackend:
                     },
                     "labels": {self.label_prefix: label[:60]},
                     "token": self._token,
+                    "forward_hf_token": False,
                 }
                 if self.namespace:
                     kwargs_sbx["namespace"] = self.namespace
@@ -980,7 +1273,19 @@ class HFSandboxBackend:
                 last_exc = exc
                 msg = str(exc)
                 if (
-                    any(code in msg for code in ("503", "429", "502", "504", "capacity", "timeout"))
+                    any(
+                        code in msg
+                        for code in (
+                            "503",
+                            "429",
+                            "502",
+                            "504",
+                            "capacity",
+                            "timeout",
+                            "ErrImagePull",
+                            "Back-off pulling",
+                        )
+                    )
                     and attempt < 5
                 ):
                     time.sleep(min(4.0 * attempt, 20.0))
@@ -1006,9 +1311,43 @@ class HFSandboxBackend:
 
     @staticmethod
     def _upload_b64_tar(sbx: Any, raw_tar: bytes, target_dir: str) -> None:
+        q_target = shlex.quote(target_dir)
+        files_api = getattr(sbx, "files", None)
+        if files_api is not None and callable(getattr(files_api, "write", None)):
+            last_exc: Exception | None = None
+            for attempt in range(1, 4):
+                try:
+                    files_api.write("/tmp/_ts_up.tgz", raw_tar)
+                    res = sbx.run(
+                        f"mkdir -p {q_target} && "
+                        f"(tar --no-same-owner -xzf /tmp/_ts_up.tgz -C {q_target} 2>/dev/null "
+                        f"|| tar -xzf /tmp/_ts_up.tgz -C {q_target}) && rm -f /tmp/_ts_up.tgz",
+                        shell=True,
+                        check=False,
+                        timeout=90.0,
+                    )
+                    if res.exit_code != 0:
+                        raise RuntimeError(f"Tar extract into {target_dir} failed: {res.stderr}")
+                    return
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc)
+                    if (
+                        any(k in msg for k in ("502", "503", "504", "timed out", "timeout"))
+                        and attempt < 3
+                    ):
+                        time.sleep(min(2.0 * attempt, 6.0))
+                        continue
+                    raise
+            assert last_exc is not None
+            raise last_exc
+
         b64 = base64.b64encode(raw_tar).decode("ascii")
+        # Fallback to stdin base64 for test doubles lacking `sbx.files.write`.
         res = sbx.run(
-            f"mkdir -p {shlex.quote(target_dir)} && base64 -d | tar --no-same-owner -xzf - -C {shlex.quote(target_dir)}",
+            f"mkdir -p {q_target} && base64 -d > /tmp/_ts_up.tgz && "
+            f"(tar --no-same-owner -xzf /tmp/_ts_up.tgz -C {q_target} 2>/dev/null || tar -xzf /tmp/_ts_up.tgz -C {q_target}) && "
+            f"rm -f /tmp/_ts_up.tgz",
             shell=True,
             stdin=b64,
             check=False,
@@ -1039,8 +1378,9 @@ class HFSandboxBackend:
             self._upload_b64_tar(sbx, tar_bytes, "/workspace")
 
         cli_ep = ((toml_data.get("environment") or {}).get("cli_entrypoint") or "").strip()
+        dotdir_rm = " ".join(f"/workspace/{d}" for d in _HARNESS_DOTDIRS)
         cmds = [
-            "rm -rf /workspace/.git /tests /solution",
+            f"rm -rf /workspace/.git /tests /solution /root/fix_binary {dotdir_rm}",
             f"find /workspace -exec touch -d '{NORMALIZED_MTIME_ISO}' {{}} +",
             "find /workspace -maxdepth 2 -name '*.sh' -exec chmod +x {} +",
         ]
@@ -1057,6 +1397,67 @@ class HFSandboxBackend:
             timeout=15.0,
         )
         clean_ok = chk.exit_code == 0
+        # Strict canonical tree SHA-256 verification when caller pins expected_workspace_tree_sha256.
+        pinned_tree_sha = self.expected_workspace_tree_sha256.get(bundle_dir.name)
+        if clean_ok and pinned_tree_sha:
+            b64_probe = base64.b64encode(REMOTE_INVENTORY_PY.encode("utf-8")).decode("ascii")
+            inv_res = sbx.run(
+                f'python3 -c "import base64, subprocess, sys; '
+                f"code = base64.b64decode('{b64_probe}').decode(); "
+                f"sys.exit(subprocess.call([sys.executable, '-c', code, '/workspace']))\"",
+                shell=True,
+                check=False,
+                timeout=30.0,
+            )
+            if inv_res.exit_code != 0 or not (inv_res.stdout or "").strip():
+                clean_ok = False
+            else:
+                inv_obs = json.loads(inv_res.stdout.strip().splitlines()[-1])
+                if inv_obs.get("sha256") != pinned_tree_sha or inv_obs.get("leaks"):
+                    clean_ok = False
+        # In-sandbox SHA-256 staging check: verify every starter file uploaded cleanly into /workspace.
+        if clean_ok and ws_dir.is_dir():
+            expected_ws_sha = compute_workspace_manifest_sha256(ws_dir)
+            sha_chk = sbx.run(
+                'python3 -c \'import hashlib, pathlib; ws=pathlib.Path("/workspace"); h=hashlib.sha256(); '
+                'files=[p for p in sorted(ws.rglob("*")) if p.is_file() and "__pycache__" not in p.parts '
+                'and ".git" not in p.parts and p.suffix!=".pyc" and p.name!="Dockerfile"]; '
+                '[h.update(p.relative_to(ws).as_posix().encode()+b"\\0"+p.read_bytes()+b"\\0") for p in files]; '
+                "print(h.hexdigest())'",
+                shell=True,
+                check=False,
+                timeout=30.0,
+            )
+            if sha_chk.exit_code == 0 and (sha_chk.stdout or "").strip():
+                remote_sha = sha_chk.stdout.strip().splitlines()[-1].strip()
+                if remote_sha != expected_ws_sha:
+                    # Only enforce exact match when the base image has no extra pre-populated repo files
+                    # (i.e. verify every local starter file exists with identical digest).
+                    local_files = {
+                        p.relative_to(ws_dir).as_posix(): __import__("hashlib")
+                        .sha256(p.read_bytes())
+                        .hexdigest()
+                        for p in sorted(ws_dir.rglob("*"))
+                        if p.is_file()
+                        and "__pycache__" not in p.parts
+                        and ".git" not in p.parts
+                        and p.suffix != ".pyc"
+                        and p.name != "Dockerfile"
+                    }
+                    per_file = sbx.run(
+                        "python3 -c 'import hashlib, json, pathlib, sys; expected=json.loads(sys.stdin.read()); "
+                        'ws=pathlib.Path("/workspace"); '
+                        "bad=[k for k,v in expected.items() if not (ws/k).is_file() or hashlib.sha256((ws/k).read_bytes()).hexdigest()!=v]; "
+                        "print(json.dumps(bad))'",
+                        shell=True,
+                        stdin=json.dumps(local_files),
+                        check=False,
+                        timeout=30.0,
+                    )
+                    if per_file.exit_code == 0 and (per_file.stdout or "").strip():
+                        mismatched = json.loads(per_file.stdout.strip().splitlines()[-1])
+                        if mismatched:
+                            clean_ok = False
         return clean_ok, clean_ok
 
     def run_separate_verifier_trial(
@@ -1072,8 +1473,17 @@ class HFSandboxBackend:
         if not image:
             raise ValueError(f"No pinned image in {bundle_dir}")
         toml_data = tomllib.loads((bundle_dir / "task.toml").read_text(encoding="utf-8"))
-        # Allow 127.0.0.1 localhost loopback (for aiohttp/ASGI local test servers) while blocking all external internet egress
-        network_policy: Any = {"allow": ["127.0.0.1"]}
+        # Enforce task.toml network_mode (`no-network` -> `"none"`, `allowlist` -> loopback-only)
+        # while always blocking outbound internet egress.
+        raw_net_mode = (
+            str((toml_data.get("environment") or {}).get("network_mode") or "allowlist")
+            .strip()
+            .lower()
+        )
+        if raw_net_mode in {"no-network", "none"}:
+            network_policy: Any = "none"
+        else:
+            network_policy = {"allow": ["127.0.0.1"]}
 
         artifacts_cfg = toml_data.get("artifacts") or [{"source": "/workspace"}]
         artifact_sources = [
@@ -1138,9 +1548,10 @@ class HFSandboxBackend:
 
                     for src_path in artifact_sources:
                         q_src = shlex.quote(src_path)
+                        dot_excl = " ".join(f"--exclude={shlex.quote(d)}" for d in _HARNESS_DOTDIRS)
                         pack_cmd = (
                             f"if [ -d {q_src} ]; then "
-                            f"echo DIR; tar -C {q_src} --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='.git' -czf - . | base64 | tr -d '\\n'; "
+                            f"echo DIR; tar -C {q_src} --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' --exclude='.git' {dot_excl} -czf - . | base64 | tr -d '\\n'; "
                             f"elif [ -f {q_src} ]; then "
                             f"echo FILE; tar -C $(dirname {q_src}) -czf - $(basename {q_src}) | base64 | tr -d '\\n'; "
                             f"fi"
@@ -1261,9 +1672,11 @@ class HFSandboxBackend:
                     combined_out,
                 )
 
+                noop_ok = (fail_n >= 1) if control_name == "noop" else True
                 passed = (
                     actual == expected_reward
                     and exec_n >= 1
+                    and noop_ok
                     and mtimes_ok
                     and git_ok
                     and (beh_ok if control_name == "known_wrong_probe" else True)
@@ -1289,6 +1702,133 @@ class HFSandboxBackend:
                 self._delete_sandbox_safely(sbx_v)
 
 
+def generate_blind_valid_alternative(
+    bundle_dir: Path,
+    *,
+    llm_client: RouterLLMClient,
+    sandbox_backend: SandboxBackend | None = None,
+    author_model: str = DEFAULT_AUTHOR_MODEL,
+    alt_model: str = DEFAULT_REVIEWER_MODEL,
+    fallback_alt_model: str | None = DEFAULT_REVIEWER_FALLBACK,
+    max_probe_repairs: int = 1,
+    trajectory: TrajectoryLogger | None = None,
+) -> tuple[Path, ControlTrialReceipt | None]:
+    """Generate `probes/valid_alternative.sh` via a blind cross-family model seeing ONLY `instruction.md` + `/workspace/`.
+
+    Never exposes `solution/` or `tests/`. When `sandbox_backend` is provided, immediately tests
+    the generated probe and permits bounded probe-only syntax/implementation repair.
+    """
+    ensure_distinct_model_families(author_model, alt_model)
+    if fallback_alt_model:
+        ensure_distinct_model_families(author_model, fallback_alt_model)
+
+    bundle_dir = bundle_dir.resolve()
+    instruction = (bundle_dir / "instruction.md").read_text(encoding="utf-8")
+    ws_manifest, ws_snippets = _blind_workspace_evidence(
+        resolve_bundle_workspace_dir(bundle_dir),
+        instruction=instruction,
+    )
+
+    sys_prompt = (
+        "You are an independent engineer solving an offline workspace task from its specification alone.\n"
+        "CRITICAL BLINDNESS RULE: You have NO access to any reference solution or hidden tests.\n"
+        "Write a standalone, self-contained shell script `probes/valid_alternative.sh` that solves the task "
+        "cleanly inside `/workspace` offline.\n"
+        "- For spreadsheet/workbook deliverables, write genuine dynamic Excel formulas compatible with headless "
+        "LibreOffice Calc (never hardcode computed numbers, and avoid non-CSE array expressions inside SUMPRODUCT "
+        "such as `MAX(0, range)` or `ROUNDUP(range, 0)` that produce `#VALUE!`).\n"
+        "- NEVER reference `/solution` or `/tests`.\n"
+        "- Emit ONLY:\n"
+        "<<<FILE: probes/valid_alternative.sh>>>\n"
+        "#!/bin/bash\nset -euo pipefail\n...\n"
+        "<<<END_FILE>>>"
+    )
+    user_prompt = (
+        f"Task ID: `{bundle_dir.name}`\n\n"
+        f"## instruction.md\n```markdown\n{instruction[:12000]}\n```\n\n"
+        f"## /workspace/ File Manifest\n"
+        + "\n".join(f"- {m}" for m in ws_manifest[:120])
+        + (
+            "\n\n## /workspace/ Files & Structured Previews\n" + "\n\n".join(ws_snippets)
+            if ws_snippets
+            else ""
+        )
+        + "\n\nEmit `probes/valid_alternative.sh` now."
+    )
+
+    alt_path = bundle_dir / "probes" / "valid_alternative.sh"
+    alt_path.parent.mkdir(parents=True, exist_ok=True)
+    models = [alt_model, *([fallback_alt_model] if fallback_alt_model else [])]
+
+    last_receipt: ControlTrialReceipt | None = None
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    for attempt in range(0, max_probe_repairs + 1):
+        blocks: dict[str, str] | None = None
+        last_exc: Exception | None = None
+        for mdl in models:
+            try:
+                blocks = llm_client.complete_file_blocks(
+                    model=mdl,
+                    messages=messages,
+                    max_tokens=16384,
+                    temperature=0.15 if attempt == 0 else 0.05,
+                    extra_body={"reasoning_effort": "low"},
+                    trajectory=trajectory,
+                    stage_label=f"blind_valid_alt_r{attempt}",
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                continue
+        if blocks is None:
+            assert last_exc is not None
+            raise last_exc
+
+        if "probes/valid_alternative.sh" not in blocks:
+            raise ValueError(
+                f"Blind valid_alternative response omitted `probes/valid_alternative.sh` (got {sorted(blocks)})"
+            )
+        script_body = blocks["probes/valid_alternative.sh"]
+        alt_path.write_text(script_body, encoding="utf-8")
+        alt_path.chmod(0o755)
+
+        if sandbox_backend is None:
+            return alt_path, None
+
+        last_receipt = sandbox_backend.run_separate_verifier_trial(
+            bundle_dir,
+            control_name="valid_alt_probe",
+            agent_script_path=alt_path,
+            expected_reward=1,
+        )
+        if trajectory is not None:
+            trajectory.log("blind_valid_alt_trial", last_receipt.model_dump())
+        if last_receipt.passed or attempt >= max_probe_repairs:
+            return alt_path, last_receipt
+
+        # Probe-only repair: show execution failure diagnostic (never hidden test source or solution)
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"Your `probes/valid_alternative.sh` failed verification (actual_reward={last_receipt.actual_reward}).\n"
+                    f"Diagnostic:\n{last_receipt.diagnostic[:2400]}\n\n"
+                    "Repair ONLY `probes/valid_alternative.sh` so it faithfully satisfies `instruction.md` and `/workspace/` "
+                    "(including dynamic recalculation under input changes for workbooks). Emit ONLY `<<<FILE: probes/valid_alternative.sh>>>`.\n\n"
+                    f"CURRENT PROBE:\n```bash\n{script_body[:8000]}\n```"
+                ),
+            },
+        ]
+
+    return alt_path, last_receipt
+
+
 def run_five_control_gate(
     bundle_dir: Path,
     *,
@@ -1301,6 +1841,10 @@ def run_five_control_gate(
     min_instruction_words: int = 80,
     max_instruction_words: int = 180,
     trajectory: TrajectoryLogger | None = None,
+    cached_parity_verdict: ParityVerdict | None = None,
+    cached_spec_test_sha256: str | None = None,
+    execution_before_parity: bool = False,
+    require_noop_passing_baseline: bool = False,
 ) -> GateReceipt:
     """Run static hygiene, blind cross-family parity judge, and all 5 separate-verifier controls."""
     bundle_dir = bundle_dir.resolve()
@@ -1323,10 +1867,21 @@ def run_five_control_gate(
         )
 
     bundle_sha = compute_bundle_sha256(bundle_dir)
+    spec_test_sha = compute_spec_test_sha256(bundle_dir)
+    ws_dir_resolved = resolve_bundle_workspace_dir(bundle_dir)
+    ws_manifest_sha = compute_workspace_manifest_sha256(ws_dir_resolved)
+    ws_tree_sha, _ = canonical_tree_inventory(
+        ws_dir_resolved, exclude_names=frozenset({"Dockerfile"})
+    )
+    tests_tree_sha, _ = canonical_tree_inventory(bundle_dir / "tests")
     if static_issues:
         return GateReceipt(
             task_id=bundle_dir.name,
             bundle_sha256=bundle_sha,
+            spec_test_sha256=spec_test_sha,
+            workspace_manifest_sha256=ws_manifest_sha,
+            workspace_tree_sha256=ws_tree_sha,
+            tests_tree_sha256=tests_tree_sha,
             docker_image=pinned_img,
             all_controls_passed=False,
             failure_stage="static_hygiene_or_partition",
@@ -1336,9 +1891,16 @@ def run_five_control_gate(
             partition_report=part_report,
         )
 
-    parity: ParityVerdict | None = None
-    if llm_client is not None:
-        parity = run_blind_parity_judge(
+    def _run_parity() -> ParityVerdict | None:
+        if llm_client is None:
+            return None
+        if (
+            cached_parity_verdict is not None
+            and cached_parity_verdict.passed
+            and cached_spec_test_sha256 == spec_test_sha
+        ):
+            return cached_parity_verdict
+        return run_blind_parity_judge(
             bundle_dir,
             llm_client=llm_client,
             author_model=author_model,
@@ -1346,10 +1908,18 @@ def run_five_control_gate(
             fallback_reviewer_model=fallback_reviewer_model,
             trajectory=trajectory,
         )
-        if not parity.passed:
+
+    parity: ParityVerdict | None = None
+    if not execution_before_parity:
+        parity = _run_parity()
+        if parity is not None and not parity.passed:
             return GateReceipt(
                 task_id=bundle_dir.name,
                 bundle_sha256=bundle_sha,
+                spec_test_sha256=spec_test_sha,
+                workspace_manifest_sha256=ws_manifest_sha,
+                workspace_tree_sha256=ws_tree_sha,
+                tests_tree_sha256=tests_tree_sha,
                 docker_image=pinned_img,
                 all_controls_passed=False,
                 failure_stage="blind_parity_judge",
@@ -1382,6 +1952,22 @@ def run_five_control_gate(
             agent_script_path=script_p,
             expected_reward=exp_rew,
         )
+        if (
+            ctrl_name == "noop"
+            and require_noop_passing_baseline
+            and receipt.passed
+            and not (receipt.executed_tests > receipt.failed_tests >= 1)
+        ):
+            receipt = receipt.model_copy(
+                update={
+                    "passed": False,
+                    "diagnostic": (
+                        "No-Op baseline capability check failed: require executed_tests > failed_tests >= 1 "
+                        f"(got executed={receipt.executed_tests}, failed={receipt.failed_tests}).\n"
+                        + receipt.diagnostic
+                    ),
+                }
+            )
         controls[ctrl_name] = receipt
         if trajectory is not None:
             trajectory.log("sandbox_control", receipt.model_dump())
@@ -1389,13 +1975,45 @@ def run_five_control_gate(
             return GateReceipt(
                 task_id=bundle_dir.name,
                 bundle_sha256=bundle_sha,
+                spec_test_sha256=spec_test_sha,
+                workspace_manifest_sha256=ws_manifest_sha,
+                workspace_tree_sha256=ws_tree_sha,
+                tests_tree_sha256=tests_tree_sha,
                 docker_image=pinned_img,
                 all_controls_passed=False,
                 failure_stage=f"ctrl_{ctrl_name}",
                 failure_reason=(
                     f"{ctrl_name} expected reward={exp_rew}, got actual_reward={receipt.actual_reward}, "
-                    f"executed_tests={receipt.executed_tests}, behavioral_ok={receipt.behavioral_failure_verified}\n"
+                    f"executed_tests={receipt.executed_tests}, failed_tests={receipt.failed_tests}, "
+                    f"behavioral_ok={receipt.behavioral_failure_verified}\n"
                     f"{receipt.diagnostic[:3600]}"
+                ),
+                holdout_screen=holdout_res,
+                partition_report=part_report,
+                parity_verdict=parity,
+                controls=controls,
+            )
+
+    if execution_before_parity:
+        parity = _run_parity()
+        if parity is not None and not parity.passed:
+            return GateReceipt(
+                task_id=bundle_dir.name,
+                bundle_sha256=bundle_sha,
+                spec_test_sha256=spec_test_sha,
+                workspace_manifest_sha256=ws_manifest_sha,
+                workspace_tree_sha256=ws_tree_sha,
+                tests_tree_sha256=tests_tree_sha,
+                docker_image=pinned_img,
+                all_controls_passed=False,
+                failure_stage="blind_parity_judge",
+                failure_reason=json.dumps(
+                    {
+                        "fn_issues": parity.fn_issues,
+                        "fp_issues": parity.fp_issues,
+                        "brittle_assertions": parity.brittle_assertions,
+                        "summary": parity.summary,
+                    }
                 ),
                 holdout_screen=holdout_res,
                 partition_report=part_report,
@@ -1406,6 +2024,10 @@ def run_five_control_gate(
     return GateReceipt(
         task_id=bundle_dir.name,
         bundle_sha256=bundle_sha,
+        spec_test_sha256=spec_test_sha,
+        workspace_manifest_sha256=ws_manifest_sha,
+        workspace_tree_sha256=ws_tree_sha,
+        tests_tree_sha256=tests_tree_sha,
         docker_image=pinned_img,
         all_controls_passed=True,
         holdout_screen=holdout_res,

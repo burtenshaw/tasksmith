@@ -13,6 +13,7 @@ Many issue-derived coding tasks become artificially easy because `instruction.md
 2. **Relocate Raw Evidence into `/workspace/context/`:**
    - Place concrete failing inputs, sample payloads, error logs, or expected output tables inside `/workspace/context/repro_notes.txt` (or `.json` / `.log`).
    - **Information Partition Rule:** Every single behavior, option interaction, return shape, and edge case enforced by the upstream tests MUST be 100% determined by `instruction.md` $\cup$ `/workspace/` — zero undocumented hidden literals!
+   - **I/O-Only Context Rule (No Pseudocode):** `/workspace/context/*` may include ONLY public signatures, raw reproduction payloads/tracebacks, concrete I/O vectors, invariants, and exception types. NEVER include step-by-step implementation algorithms, numbered control-flow recipes, internal helper delegation recipes, or root-cause hints (`Algorithm for ...`, `Root cause hint:`, `Implementation steps:`, `Step-by-step recipe:`).
 
 3. **Keep Reference Code Untouched:**
    - Do NOT alter `solution/` or `tests/`. The human repository commit remains the exact ground-truth oracle.

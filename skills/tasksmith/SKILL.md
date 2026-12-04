@@ -1,6 +1,6 @@
 ---
 name: tasksmith
-description: Evolve, gate, rank, and calibrate Harbor RL agent tasks using `tasksmith` (`seed`, `evolve`, `gate`, `rank`, `calibrate`). Use when ingesting seeds or existing Harbor bundles, widening easy (`8/8`) repository or terminal/knowledge tasks into harder multi-step tasks, running the 5-control separate-verifier sandbox gate with a cross-family blind parity judge, ranking sibling candidates with Deita filtering, or running sequential `K=2 -> K=8` base-model rollout calibration.
+description: Evolve, gate, rank, calibrate, and qualify Harbor RL agent tasks using `tasksmith` (`seed`, `evolve`, `gate`, `rank`, `calibrate`, `qualify`). Use when ingesting seeds or existing Harbor bundles, widening easy (`8/8`) repository, workbook, or terminal/knowledge tasks into harder multi-step tasks, running the 5-control separate-verifier sandbox gate with a cross-family blind parity judge and anti-triviality escalation, ranking sibling candidates with Deita filtering, or qualifying batches with automatic `evolve_inbox.jsonl` routing.
 ---
 
 # Tasksmith Skill
@@ -58,6 +58,26 @@ tasksmith gate ./children/workflow-task-01-g1 --normalize-first -o gate_receipt.
 # 4. Deita sibling ranking + diversity filtering
 tasksmith rank ./candidates.jsonl --max-cosine-sim 0.85 --top-k 32 -o ranked.json
 
+# 2c. Track 2 workbook recalculation with cross-family blind alternate + anti-triviality escalation
+tasksmith evolve \
+  --track track2 \
+  --operator recalc_workbook \
+  --parent ./parents/workbook-task-01 \
+  --output ./children/workbook-task-01-g1 \
+  --blind-valid-alt \
+  --anti-triviality \
+  --qwen4-model Qwen/Qwen3-32B \
+  --max-escalations 1 \
+  --holdout holdouts.json
+
 # 5. Evaluate K=2 -> K=8 sequential rollout calibration
 tasksmith calibrate --attempts ./rollout_attempts.jsonl --events-dir runs/_pipectl/events -o calibration.json
+
+# 6. Model qualification (offline receipts, strict bound matrix, or live sandboxes) + evolve_inbox routing
+tasksmith qualify \
+  --attempts ./rollout_draws.jsonl \
+  --model Qwen/Qwen3-32B \
+  --evolve-inbox ./evolve_inbox.jsonl \
+  --events-dir runs/_pipectl/events \
+  -o qualified.json
 ```

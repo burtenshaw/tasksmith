@@ -12,29 +12,96 @@ import ast
 import difflib
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from tasksmith.gate import (
     SandboxBackend,
+    generate_blind_valid_alternative,
     run_five_control_gate,
     scrub_git_and_normalize_mtimes,
 )
 from tasksmith.llm import (
     DEFAULT_AUTHOR_MODEL,
+    DEFAULT_QWEN4_MAX_TOKENS,
+    DEFAULT_QWEN4_MODEL,
     DEFAULT_REVIEWER_FALLBACK,
     DEFAULT_REVIEWER_MODEL,
     RouterLLMClient,
     TrajectoryLogger,
 )
-from tasksmith.models import EvolutionEffort, GateReceipt
+from tasksmith.models import (
+    EvolutionEffort,
+    GateReceipt,
+    ParityVerdict,
+    RolloutAttempt,
+)
 from tasksmith.operator_loader import format_contrastive_examples, load_operator_pack
+from tasksmith.qualify import run_qwen4_anti_triviality_screen
 from tasksmith.seed import HoldoutScreener
+
+_POLYGLOT_SOURCE_SUFFIXES = frozenset(
+    {".py", ".go", ".rs", ".ts", ".tsx", ".js", ".jsx", ".c", ".cc", ".cpp", ".h", ".hpp", ".java"}
+)
+_POLYGLOT_IDENT_RE = re.compile(
+    r"\b(?:func|fn|def|function|class|struct|interface)\s+([A-Za-z_][A-Za-z0-9_]{2,})"
+)
+
+
+def discover_polyglot_coupled_files(
+    defective_ws: Path,
+    head_ws: Path,
+    *,
+    source_subdirs: Sequence[str] = (),
+    max_coupled: int = 6,
+) -> dict[str, Any]:
+    """Language-agnostic diff-hunk and symbol-reference discovery for Go/Rust/JS/TS/C/C++/Java/Python repos."""
+    roots = [head_ws / sr for sr in source_subdirs if (head_ws / sr).is_dir()] or [head_ws]
+    changed_files: list[str] = []
+    anchor_idents: set[str] = set()
+    all_files: dict[str, str] = {}
+
+    for root in roots:
+        for path in sorted(root.rglob("*")):
+            if (
+                not path.is_file()
+                or path.suffix.lower() not in _POLYGLOT_SOURCE_SUFFIXES
+                or "__pycache__" in path.parts
+                or ".git" in path.parts
+                or "node_modules" in path.parts
+                or path.stat().st_size > 128_000
+            ):
+                continue
+            rel = path.relative_to(head_ws).as_posix()
+            head_txt = path.read_text(encoding="utf-8", errors="ignore")
+            all_files[rel] = head_txt
+            def_p = defective_ws / rel
+            def_txt = def_p.read_text(encoding="utf-8", errors="ignore") if def_p.is_file() else ""
+            if def_txt != head_txt:
+                changed_files.append(rel)
+                for m in _POLYGLOT_IDENT_RE.finditer(head_txt):
+                    anchor_idents.add(m.group(1))
+
+    scored: list[tuple[int, str]] = []
+    changed_set = set(changed_files)
+    for rel, txt in all_files.items():
+        if rel in changed_set:
+            continue
+        hits = sum(1 for ident in anchor_idents if re.search(rf"\b{re.escape(ident)}\b", txt))
+        if hits > 0:
+            scored.append((hits, rel))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return {
+        "changed_files": sorted(changed_set),
+        "anchor_identifiers": sorted(anchor_idents)[:40],
+        "coupled_files": [rel for _, rel in scored[:max_coupled]],
+    }
 
 
 @dataclass(frozen=True)
@@ -441,15 +508,34 @@ def _prepare_harbor_separate_verifier_base(
         (env_dir / "Dockerfile").unlink(missing_ok=True)
         workspace = env_dir
 
-    # Update task.toml `[task] name` and ensure `workdir = "/workspace"` under `[environment]`
+    # Update task.toml `[task] name` and ensure `workdir = "/workspace"` under both
+    # `[environment]` and `[verifier.environment]` (Harbor 0.25 separate-verifier staging).
     old_name = (toml_data.get("task") or {}).get("name", parent_dir.name)
     prefix = old_name.split("/", 1)[0] if "/" in old_name else "tasksmith"
     new_qname = f"{prefix}/{child_task_id}"
     toml_text = toml_text.replace(f'name = "{old_name}"', f'name = "{new_qname}"', 1)
-    if 'workdir = "' not in toml_text and "[environment]" in toml_text:
-        toml_text = toml_text.replace(
-            "[environment]\n", '[environment]\nworkdir = "/workspace"\n', 1
+    if re.search(r"(?m)^\[environment\][ \t]*$", toml_text) and not (
+        toml_data.get("environment") or {}
+    ).get("workdir"):
+        toml_text = re.sub(
+            r"(?m)^(\[environment\][ \t]*\r?\n)",
+            r'\1workdir = "/workspace"\n',
+            toml_text,
+            count=1,
         )
+    ver_env = ((toml_data.get("verifier") or {}).get("environment")) or {}
+    if re.search(r"(?m)^\[verifier\.environment\][ \t]*$", toml_text):
+        if not ver_env.get("workdir"):
+            toml_text = re.sub(
+                r"(?m)^(\[verifier\.environment\][ \t]*\r?\n)",
+                r'\1workdir = "/workspace"\n',
+                toml_text,
+                count=1,
+            )
+    else:
+        if not toml_text.endswith("\n"):
+            toml_text += "\n"
+        toml_text += '\n[verifier.environment]\nworkdir = "/workspace"\n'
     toml_path.write_text(toml_text, encoding="utf-8")
     return workspace
 
@@ -579,9 +665,19 @@ def evolve_track1_bundle(
     screener: HoldoutScreener | None = None,
     operators_root: Path | None = None,
     max_repairs: int = 3,
+    blind_valid_alternative: bool = False,
+    execution_before_parity: bool = False,
+    require_noop_passing_baseline: bool = False,
+    anti_triviality_fn: Callable[[Path, int], RolloutAttempt] | None = None,
+    qwen4_client: RouterLLMClient | None = None,
+    qwen4_model: str = DEFAULT_QWEN4_MODEL,
+    qwen4_max_turns: int = 25,
+    qwen4_max_tokens: int = DEFAULT_QWEN4_MAX_TOKENS,
+    qwen4_k_screen: int = 1,
+    max_escalations: int = 0,
     trajectory_path: Path | None = None,
 ) -> tuple[GateReceipt, dict[str, Any]]:
-    """Run Track 1 complexity evolution (`context_relocation` or `subgraph_ablation`) + 5-control gate with bounded repair."""
+    """Run Track 1 complexity evolution (`context_relocation` or `subgraph_ablation`) + 5-control gate + optional Qwen4 check."""
     if operator_name not in {"context_relocation", "subgraph_ablation"}:
         raise ValueError(f"Unsupported Track 1 operator: {operator_name!r}")
 
@@ -604,29 +700,118 @@ def evolve_track1_bundle(
     defective_ws, raw_head_ws, source_roots, _ = materialize_parent_trees(parent_dir)
     parent_inst = (parent_dir / "instruction.md").read_text(encoding="utf-8")
 
+    run_anti_triv = anti_triviality_fn is not None or qwen4_client is not None
+    cur_ablation_count = ablation_count
+    hardening_rounds_used = 0
+
     with tempfile.TemporaryDirectory(prefix="ts-head-") as merged_tmp:
         head_ws = build_merged_head_tree(parent_dir, raw_head_ws, Path(merged_tmp) / "head")
-        return _evolve_track1_with_head(
-            parent_dir,
-            child_dir,
-            child_task_id=child_task_id,
-            defective_ws=defective_ws,
-            head_ws=head_ws,
-            source_roots=source_roots,
-            parent_inst=parent_inst,
-            op_spec=op_spec,
-            operator_name=operator_name,
-            llm_client=llm_client,
-            sandbox_backend=sandbox_backend,
-            author_model=author_model,
-            reviewer_model=reviewer_model,
-            fallback_reviewer_model=fallback_reviewer_model,
-            effort=effort,
-            ablation_count=ablation_count,
-            screener=screener,
-            max_repairs=max_repairs,
-            traj=traj,
-        )
+        last_good_receipt: GateReceipt | None = None
+        last_good_meta: dict[str, Any] | None = None
+        backup_dir = Path(merged_tmp) / "prev_child_backup"
+        while True:
+            try:
+                receipt, meta = _evolve_track1_with_head(
+                    parent_dir,
+                    child_dir,
+                    child_task_id=child_task_id,
+                    defective_ws=defective_ws,
+                    head_ws=head_ws,
+                    source_roots=source_roots,
+                    parent_inst=parent_inst,
+                    op_spec=op_spec,
+                    operator_name=operator_name,
+                    llm_client=llm_client,
+                    sandbox_backend=sandbox_backend,
+                    author_model=author_model,
+                    reviewer_model=reviewer_model,
+                    fallback_reviewer_model=fallback_reviewer_model,
+                    effort=effort,
+                    ablation_count=cur_ablation_count,
+                    screener=screener,
+                    max_repairs=max_repairs,
+                    blind_valid_alternative=blind_valid_alternative,
+                    execution_before_parity=execution_before_parity,
+                    require_noop_passing_baseline=require_noop_passing_baseline,
+                    traj=traj,
+                )
+            except ValueError as exc:
+                if (
+                    hardening_rounds_used > 0
+                    and last_good_receipt is not None
+                    and last_good_meta is not None
+                ):
+                    if backup_dir.is_dir():
+                        if child_dir.exists():
+                            shutil.rmtree(child_dir)
+                        shutil.copytree(backup_dir, child_dir)
+                    fail_rec = last_good_receipt.model_copy(
+                        update={
+                            "all_controls_passed": False,
+                            "failure_stage": "qwen4_anti_triviality_failed",
+                            "failure_reason": (
+                                f"Escalation to ablation_count={cur_ablation_count} failed ({exc}); "
+                                f"previous rung was solved trivially by {qwen4_model}."
+                            ),
+                        }
+                    )
+                    last_good_meta["hardening_rounds_used"] = hardening_rounds_used
+                    return fail_rec, last_good_meta
+                raise
+
+            if not receipt.all_controls_passed or not run_anti_triv:
+                return receipt, meta
+
+            screen = run_qwen4_anti_triviality_screen(
+                child_dir,
+                rollout_fn=anti_triviality_fn,
+                llm_client=qwen4_client,
+                sandbox_backend=sandbox_backend,
+                model=qwen4_model,
+                k_screen=qwen4_k_screen,
+                max_turns=qwen4_max_turns,
+                max_tokens=qwen4_max_tokens,
+                trajectory=traj,
+            )
+            screen = screen.model_copy(
+                update={
+                    "escalated": hardening_rounds_used > 0,
+                    "hardening_rounds_used": hardening_rounds_used,
+                }
+            )
+            traj.log(f"track1_qwen4_anti_triviality_p{hardening_rounds_used}", screen.model_dump())
+
+            if screen.status != "completed" or screen.hard_verified:
+                receipt = receipt.model_copy(update={"anti_triviality": screen})
+                meta["hardening_rounds_used"] = hardening_rounds_used
+                meta["anti_triviality"] = screen.model_dump()
+                return receipt, meta
+
+            # Anti-triviality escalation: back up gated child and widen ablation_count by +1
+            if operator_name == "subgraph_ablation" and hardening_rounds_used < max_escalations:
+                hardening_rounds_used += 1
+                last_good_receipt = receipt.model_copy(update={"anti_triviality": screen})
+                last_good_meta = {**meta, "anti_triviality": screen.model_dump()}
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                shutil.copytree(child_dir, backup_dir)
+                cur_ablation_count = len(meta.get("ablated_extra_symbols") or []) + 1
+                continue
+
+            receipt = receipt.model_copy(
+                update={
+                    "all_controls_passed": False,
+                    "failure_stage": "qwen4_anti_triviality_failed",
+                    "failure_reason": (
+                        f"{qwen4_model} solved Track 1 task ({screen.solved}/{screen.valid}, "
+                        f"mean_turns={screen.turns_used}) after {hardening_rounds_used} escalation(s)"
+                    ),
+                    "anti_triviality": screen,
+                }
+            )
+            meta["hardening_rounds_used"] = hardening_rounds_used
+            meta["anti_triviality"] = screen.model_dump()
+            return receipt, meta
 
 
 def _evolve_track1_with_head(
@@ -649,6 +834,9 @@ def _evolve_track1_with_head(
     ablation_count: int | None,
     screener: HoldoutScreener | None,
     max_repairs: int,
+    blind_valid_alternative: bool,
+    execution_before_parity: bool,
+    require_noop_passing_baseline: bool,
     traj: TrajectoryLogger,
 ) -> tuple[GateReceipt, dict[str, Any]]:
     # Prepare child directory base
@@ -702,8 +890,9 @@ def _evolve_track1_with_head(
             _ensure_package_artifacts_and_submitted_files(child_dir, source_roots, trial_touched)
             _write_untouched_human_solution(child_dir, head_ws, trial_touched)
 
-            # Build single-symbol necessity probe: restore full merged head EXCEPT keep ONLY `[sym]` ablated
-            # so every accepted extra symbol is individually proved necessary to pass the graded tests!
+            # Build self-contained single-symbol necessity probe (zero `/solution` dependency):
+            # restore full merged head EXCEPT keep ONLY `[sym]` ablated so every accepted extra
+            # symbol is individually proved necessary to pass the graded tests.
             tmp_partial = child_dir / "probes" / "_partial_check.sh"
             tmp_partial.parent.mkdir(parents=True, exist_ok=True)
             p_lines = ["#!/bin/bash", "set -euo pipefail"]
@@ -712,15 +901,17 @@ def _evolve_track1_with_head(
                 if p_par and p_par != ".":
                     p_lines.append(f"mkdir -p -- /workspace/{p_par}")
                 if sym.rel_path != trel:
-                    p_lines.append(f"cp /solution/reference/{trel} /workspace/{trel}")
+                    body_text = (head_ws / trel).read_text(encoding="utf-8")
                 else:
-                    head_with_sym_ablated = ablate_symbols_in_file(
+                    body_text = ablate_symbols_in_file(
                         (head_ws / trel).read_text(encoding="utf-8"), [sym]
                     )
-                    eof_tag = f"EOF_TS_{abs(hash(trel)) % 100000}"
-                    p_lines.append(
-                        f"cat <<'{eof_tag}' > /workspace/{trel}\n{head_with_sym_ablated.rstrip()}\n{eof_tag}"
-                    )
+                eof_tag = f"EOF_TS_{hashlib.sha256(trel.encode('utf-8')).hexdigest()[:10].upper()}"
+                while eof_tag in body_text:
+                    eof_tag += "_X"
+                p_lines.append(
+                    f"cat <<'{eof_tag}' > /workspace/{trel}\n{body_text.rstrip()}\n{eof_tag}"
+                )
             partial_script_body = "\n".join(p_lines) + "\n"
             tmp_partial.write_text(partial_script_body, encoding="utf-8")
             tmp_partial.chmod(0o755)
@@ -877,6 +1068,17 @@ def _evolve_track1_with_head(
         rel for rel in touched_rels if "/" in rel and not rel.endswith(("__main__.py", "cli.py"))
     ]
 
+    alt_probe_block = (
+        "(Do NOT emit `probes/valid_alternative.sh`; an independent blind cross-family model will synthesize it.)\n"
+        if blind_valid_alternative
+        else (
+            "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/bash\nset -euo pipefail\n"
+            "...writes a clean, semantically equivalent alternative implementation (distinct variable/helper structure, "
+            "NOT a byte-copy of /solution; replace target `def` via Python `ast` line numbers or write the complete file "
+            "— NEVER use fragile multi-line `assert old in text` substring replacement!) into /workspace/<pkg>/... that MUST PASS all tests (reward 1)...\n"
+            "<<<END_FILE>>>\n"
+        )
+    )
     sys_prompt = (
         f"{op_spec.prompt_text.strip()}\n\n"
         f"{examples_block}\n\n"
@@ -884,13 +1086,16 @@ def _evolve_track1_with_head(
         "1. Emit ONLY file blocks wrapped in exact markers:\n"
         "<<<FILE: instruction.md>>>\n...contents...\n<<<END_FILE>>>\n"
         "<<<FILE: context/repro_notes.txt>>>\n...raw logs/inputs/configs relocated out of instruction.md...\n<<<END_FILE>>>\n"
-        "<<<FILE: probes/known_wrong.sh>>>\n#!/bin/bash\nset -euo pipefail\n...writes a syntax-valid Python counterexample/incomplete fix into /workspace/<pkg>/... that MUST FAIL the tests (reward 0)...\n<<<END_FILE>>>\n"
-        "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/bash\nset -euo pipefail\n...writes a clean, semantically equivalent alternative implementation (distinct variable/helper structure, NOT a byte-copy of /solution; replace target `def` via Python `ast` line numbers or write the complete file — NEVER use fragile multi-line `assert old in text` substring replacement!) into /workspace/<pkg>/... that MUST PASS all tests (reward 1)...\n<<<END_FILE>>>\n"
-        "2. `instruction.md` MUST be strictly 90 to 165 words (hard gate: 80..180 words!), written as a natural colleague handoff.\n"
+        "<<<FILE: probes/known_wrong.sh>>>\n#!/bin/bash\nset -euo pipefail\n...writes a self-contained syntax-valid Python counterexample/incomplete fix into /workspace/<pkg>/... (NEVER copying /solution) that MUST FAIL the tests (reward 0)...\n<<<END_FILE>>>\n"
+        + alt_probe_block
+        + "2. `instruction.md` MUST be strictly 90 to 165 words (hard gate: 80..180 words!), written as a natural colleague handoff.\n"
         f"3. NEVER mention internal module file paths {forbidden_internal_paths} or `a() -> b() -> c()` call chains in `instruction.md`! "
         "Name the package/public API and point to `/workspace/context/` for reproduction cases and edge-case logs.\n"
-        "4. Every single behavior, return shape, exception, or edge case asserted by the upstream tests MUST be 100% determined by `instruction.md` UNION `/workspace/context/...`.\n"
-        "5. NEVER output or modify `solution/` or `tests/` — the real human repository commit is the immutable oracle."
+        "4. I/O-ONLY CONTEXT RULE (NO PSEUDOCODE): `/workspace/context/*` may include ONLY public signatures, raw reproduction payloads/tracebacks, "
+        "concrete I/O vectors, invariants, and exception types. NEVER include step-by-step implementation algorithms, numbered control-flow recipes, "
+        "internal helper delegation recipes, or root-cause hints (`Algorithm for ...`, `Root cause hint:`, `Implementation steps:`, `Step-by-step recipe:`).\n"
+        "5. Every single behavior, return shape, exception, or edge case asserted by the upstream tests MUST be 100% determined by `instruction.md` UNION `/workspace/context/...`.\n"
+        "6. NEVER output or modify `solution/` or `tests/` — the real human repository commit is the immutable oracle."
     )
 
     user_prompt = (
@@ -912,6 +1117,8 @@ def _evolve_track1_with_head(
         for rel, body in parsed_files.items():
             # Enforce Track 1 immutability of solution/ and tests/!
             if rel.startswith(("solution/", "tests/", "task.toml")):
+                continue
+            if blind_valid_alternative and rel == "probes/valid_alternative.sh":
                 continue
             if rel == "instruction.md":
                 (child_dir / "instruction.md").write_text(body, encoding="utf-8")
@@ -945,8 +1152,22 @@ def _evolve_track1_with_head(
         stage_label=f"track1_author_{operator_name}",
     )
     _apply_author_files(author_files)
+    if blind_valid_alternative:
+        scrub_git_and_normalize_mtimes(child_dir)
+        generate_blind_valid_alternative(
+            child_dir,
+            llm_client=llm_client,
+            sandbox_backend=sandbox_backend,
+            author_model=author_model,
+            alt_model=reviewer_model,
+            fallback_alt_model=fallback_reviewer_model,
+            max_probe_repairs=1,
+            trajectory=traj,
+        )
 
     last_receipt: GateReceipt | None = None
+    cached_parity: ParityVerdict | None = None
+    cached_spec_test_sha: str | None = None
     for repair_round in range(0, max_repairs + 1):
         # Always re-verify human solution immutability, sandbox-verified partial probe, & normalize mtimes before gating
         _write_untouched_human_solution(child_dir, head_ws, touched_rels)
@@ -966,7 +1187,14 @@ def _evolve_track1_with_head(
             fallback_reviewer_model=fallback_reviewer_model,
             screener=screener,
             trajectory=traj,
+            cached_parity_verdict=cached_parity,
+            cached_spec_test_sha256=cached_spec_test_sha,
+            execution_before_parity=execution_before_parity,
+            require_noop_passing_baseline=require_noop_passing_baseline,
         )
+        if last_receipt.parity_verdict is not None and last_receipt.parity_verdict.passed:
+            cached_parity = last_receipt.parity_verdict
+            cached_spec_test_sha = last_receipt.spec_test_sha256
         if last_receipt.all_controls_passed or repair_round >= max_repairs:
             break
 
@@ -984,25 +1212,37 @@ def _evolve_track1_with_head(
                     ctx_blocks.append(
                         f"<<<FILE: {rel_c}>>>\n{cp.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>"
                     )
+        probe_names = (
+            ("probes/known_wrong.sh",)
+            if blind_valid_alternative
+            else ("probes/known_wrong.sh", "probes/valid_alternative.sh")
+        )
         probe_blocks: list[str] = []
-        for pname in ("probes/known_wrong.sh", "probes/valid_alternative.sh"):
+        for pname in probe_names:
             pp = child_dir / pname
             if pp.is_file():
                 probe_blocks.append(
                     f"<<<FILE: {pname}>>>\n{pp.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>"
                 )
 
+        probe_repair_rule = (
+            "- `probes/known_wrong.sh` syntax-valid Python that FAILS at least one test (reward 0). Do NOT emit `probes/valid_alternative.sh` (synthesized blindly by the cross-family model).\n"
+            if blind_valid_alternative
+            else "- `probes/known_wrong.sh` syntax-valid Python that FAILS at least one test (reward 0), and `probes/valid_alternative.sh` clean alternative Python that PASSES all tests (reward 1).\n"
+        )
         repair_msg = (
             f"Gate check FAILED at stage `{last_receipt.failure_stage}` (round {repair_round + 1}/{max_repairs}).\n"
             f"EXACT DIAGNOSTIC:\n{last_receipt.failure_reason}\n\n"
             "Fix the exact issue cleanly while keeping:\n"
             f"- `instruction.md` strictly between 90 and 165 words (current words={last_receipt.partition_report.word_count}), zero internal file paths {forbidden_internal_paths}, zero call chains.\n"
+            "- I/O-Only Context Rule: `/workspace/context/*` contains ONLY public signatures, raw reproduction payloads/tracebacks, concrete I/O vectors, invariants, and exception types (ZERO implementation algorithms or step-by-step recipes).\n"
             "- Complete behavioral specification across `instruction.md` UNION `context/...` so the blind parity judge passes with 0 FN/FP issues.\n"
-            "- `probes/known_wrong.sh` syntax-valid Python that FAILS at least one test (reward 0), and `probes/valid_alternative.sh` clean alternative Python that PASSES all tests (reward 1).\n"
-            "Emit ONLY the modified `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks (`instruction.md`, `context/...`, `probes/...`).\n\n"
+            + probe_repair_rule
+            + "Emit ONLY the modified `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks (`instruction.md`, `context/...`, `probes/...`).\n\n"
             f"CURRENT FILES:\n<<<FILE: instruction.md>>>\n{cur_inst.rstrip()}\n<<<END_FILE>>>\n\n"
             + "\n\n".join(ctx_blocks + probe_blocks)
         )
+        prev_spec_sha = last_receipt.spec_test_sha256
         try:
             rep_files = llm_client.complete_file_blocks(
                 model=author_model,
@@ -1013,11 +1253,29 @@ def _evolve_track1_with_head(
                 ],
                 max_tokens=16384,
                 temperature=0.1,
-                extra_body={"reasoning_effort": "none"},
+                extra_body={"reasoning_effort": "low"},
                 trajectory=traj,
                 stage_label=f"track1_repair_r{repair_round + 1}",
             )
             _apply_author_files(rep_files)
+            if blind_valid_alternative:
+                from tasksmith.gate import compute_spec_test_sha256
+
+                if (
+                    compute_spec_test_sha256(child_dir) != prev_spec_sha
+                    or last_receipt.failure_stage == "ctrl_valid_alt_probe"
+                ):
+                    scrub_git_and_normalize_mtimes(child_dir)
+                    generate_blind_valid_alternative(
+                        child_dir,
+                        llm_client=llm_client,
+                        sandbox_backend=sandbox_backend,
+                        author_model=author_model,
+                        alt_model=reviewer_model,
+                        fallback_alt_model=fallback_reviewer_model,
+                        max_probe_repairs=1,
+                        trajectory=traj,
+                    )
         except ValueError:
             break
 
