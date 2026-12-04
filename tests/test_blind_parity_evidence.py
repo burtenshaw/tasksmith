@@ -40,7 +40,9 @@ def test_reviewer_sees_all_selected_tests_fixtures_and_local_dependencies(tmp_pa
     )
     (source / "conftest.py").write_text('pytest_plugins = ["tests.local_plugin"]\n')
     (source / "tests/local_plugin.py").write_text("PLUGIN_MARKER = True\n")
-    (source / "tests/helpers.py").write_text("from .constants import VALUE\ndef expected(): return VALUE\n")
+    (source / "tests/helpers.py").write_text(
+        "from .constants import VALUE\ndef expected(): return VALUE\n"
+    )
     (source / "tests/constants.py").write_text("VALUE = 'fixture dependency'\n")
     (source / "app.py").write_text("SECRET_ORACLE_IMPLEMENTATION = True\n")
     with (source / "tests/conftest.py").open("a") as out:
@@ -50,7 +52,9 @@ def test_reviewer_sees_all_selected_tests_fixtures_and_local_dependencies(tmp_pa
     prompt = reviewer.prompts[0]
     assert all(f"selected assertion {n}" in prompt for n in range(5))
     assert (
-        "def fixture()" in prompt and "def expected()" in prompt and "VALUE = 'fixture dependency'" in prompt
+        "def fixture()" in prompt
+        and "def expected()" in prompt
+        and "VALUE = 'fixture dependency'" in prompt
     )
     assert "PLUGIN_MARKER = True" in prompt
     assert "SECRET_ORACLE_IMPLEMENTATION" not in prompt

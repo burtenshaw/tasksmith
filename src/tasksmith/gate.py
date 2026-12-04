@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import io
 import json
 import os
@@ -52,7 +53,9 @@ NORMALIZED_MTIME_EPOCH = 1767225600  # 2026-01-01T00:00:00Z
 NORMALIZED_MTIME_ISO = "2026-01-01T00:00:00Z"
 
 _PINNED_DIGEST_RE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
-_PINNED_FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+@sha256:[0-9a-f]{64})\b", re.I | re.M)
+_PINNED_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+@sha256:[0-9a-f]{64})\b", re.I | re.M
+)
 _IMPORT_OR_SYNTAX_ERR_RE = re.compile(
     r"(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError)"
 )
@@ -168,7 +171,12 @@ def scrub_git_and_normalize_mtimes(bundle_dir: Path) -> None:
         elif git_entry.exists() or git_entry.is_symlink():
             git_entry.unlink()
 
-    for sh in ("solution/solve.sh", "tests/test.sh", "probes/known_wrong.sh", "probes/valid_alternative.sh"):
+    for sh in (
+        "solution/solve.sh",
+        "tests/test.sh",
+        "probes/known_wrong.sh",
+        "probes/valid_alternative.sh",
+    ):
         sp = bundle_dir / sh
         if sp.is_file():
             sp.chmod(sp.stat().st_mode | 0o755)
@@ -180,10 +188,8 @@ def scrub_git_and_normalize_mtimes(bundle_dir: Path) -> None:
             if p.is_file():
                 p.unlink()
             continue
-        try:
+        with contextlib.suppress(OSError):
             os.utime(p, (NORMALIZED_MTIME_EPOCH, NORMALIZED_MTIME_EPOCH))
-        except OSError:
-            pass
 
 
 def check_behavioral_pytest_ast(py_source: str) -> list[str]:
@@ -197,9 +203,15 @@ def check_behavioral_pytest_ast(py_source: str) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             fn = node.func
-            attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            attr = (
+                fn.attr
+                if isinstance(fn, ast.Attribute)
+                else (fn.id if isinstance(fn, ast.Name) else "")
+            )
             if attr in {"getsource", "getsourcelines"}:
-                issues.append(f"Verifier calls forbidden `{attr}` source inspection at line {node.lineno}")
+                issues.append(
+                    f"Verifier calls forbidden `{attr}` source inspection at line {node.lineno}"
+                )
     return issues
 
 
@@ -207,7 +219,9 @@ def resolve_bundle_workspace_dir(bundle_dir: Path) -> Path:
     """Locate the starter workspace directory inside `environment/`."""
     if (bundle_dir / "environment" / "workspace").is_dir():
         return bundle_dir / "environment" / "workspace"
-    if (bundle_dir / "environment" / "source").is_dir() and (bundle_dir / "environment" / "Dockerfile").is_file():
+    if (bundle_dir / "environment" / "source").is_dir() and (
+        bundle_dir / "environment" / "Dockerfile"
+    ).is_file():
         return bundle_dir / "environment" / "source"
     return bundle_dir / "environment"
 
@@ -261,21 +275,28 @@ def run_static_hygiene_checks(
         leaked = [
             p.relative_to(ws_dir).as_posix()
             for p in ws_dir.rglob("*")
-            if p.is_file() and p.name in {"solve.sh", "test_outputs.py", "expected.json", "contract.json"}
+            if p.is_file()
+            and p.name in {"solve.sh", "test_outputs.py", "expected.json", "contract.json"}
         ]
         if leaked:
             issues.append(f"Starter workspace leaks verifier/oracle files: {leaked}")
         unnormalized = [
             p.relative_to(ws_dir).as_posix()
             for p in ws_dir.rglob("*")
-            if p.is_file() and "__pycache__" not in p.parts and int(p.stat().st_mtime) != NORMALIZED_MTIME_EPOCH
+            if p.is_file()
+            and "__pycache__" not in p.parts
+            and int(p.stat().st_mtime) != NORMALIZED_MTIME_EPOCH
         ]
         if unnormalized:
-            issues.append(f"Workspace file mtimes are not normalized to {NORMALIZED_MTIME_ISO}: {unnormalized[:5]}")
+            issues.append(
+                f"Workspace file mtimes are not normalized to {NORMALIZED_MTIME_ISO}: {unnormalized[:5]}"
+            )
 
     test_py = bundle_dir / "tests" / "test_outputs.py"
     if test_py.is_file():
-        issues.extend(check_behavioral_pytest_ast(test_py.read_text(encoding="utf-8", errors="ignore")))
+        issues.extend(
+            check_behavioral_pytest_ast(test_py.read_text(encoding="utf-8", errors="ignore"))
+        )
 
     holdout_res = (
         screener.screen_bundle(bundle_dir)
@@ -285,7 +306,11 @@ def run_static_hygiene_checks(
     if not holdout_res.passed:
         issues.append(f"Holdout overlap detected: {holdout_res.violations}")
 
-    inst_text = (bundle_dir / "instruction.md").read_text(encoding="utf-8") if (bundle_dir / "instruction.md").is_file() else ""
+    inst_text = (
+        (bundle_dir / "instruction.md").read_text(encoding="utf-8")
+        if (bundle_dir / "instruction.md").is_file()
+        else ""
+    )
     part_report = audit_information_partition(
         inst_text,
         ws_dir,
@@ -304,7 +329,9 @@ def run_static_hygiene_checks(
 _MAX_VERIFIER_EVIDENCE_CHARS = 320_000
 
 
-def _pytest_local_imports(module: ast.Module, file: Path, source: Path, test_dirs: set[Path]) -> set[Path]:
+def _pytest_local_imports(
+    module: ast.Module, file: Path, source: Path, test_dirs: set[Path]
+) -> set[Path]:
     """Collect test-side modules without exposing the upstream implementation in tests/source."""
     found: set[Path] = set()
     for node in ast.walk(module):
@@ -319,21 +346,29 @@ def _pytest_local_imports(module: ast.Module, file: Path, source: Path, test_dir
                 bases = (base,)
             prefix = node.module or ""
             names = [prefix, *(f"{prefix}.{entry.name}".strip(".") for entry in node.names)]
-        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets):
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets
+        ):
             try:
                 plugins = ast.literal_eval(node.value)
             except (ValueError, TypeError) as exc:
-                raise ValueError(f"Cannot resolve dynamic pytest_plugins in {file.relative_to(source)}") from exc
+                raise ValueError(
+                    f"Cannot resolve dynamic pytest_plugins in {file.relative_to(source)}"
+                ) from exc
             names = [plugins] if isinstance(plugins, str) else list(plugins)
         else:
             continue
         for dotted in names:
-            if not isinstance(dotted, str) or not all(part.isidentifier() for part in dotted.split(".")):
+            if not isinstance(dotted, str) or not all(
+                part.isidentifier() for part in dotted.split(".")
+            ):
                 continue
             for base in bases:
                 path = base.joinpath(*dotted.split("."))
                 for candidate in (path.with_suffix(".py"), path / "__init__.py"):
-                    if candidate.is_file() and any(candidate.is_relative_to(root) for root in test_dirs):
+                    if candidate.is_file() and any(
+                        candidate.is_relative_to(root) for root in test_dirs
+                    ):
                         found.add(candidate)
     return found
 
@@ -355,7 +390,9 @@ def _blind_verifier_evidence(tests_dir: Path) -> list[str]:
         blob = f"### tests/{rel}\n```\n{body}\n```"
         size += len(blob)
         if size > _MAX_VERIFIER_EVIDENCE_CHARS:
-            raise ValueError(f"Verifier evidence exceeds {_MAX_VERIFIER_EVIDENCE_CHARS} characters at tests/{rel}")
+            raise ValueError(
+                f"Verifier evidence exceeds {_MAX_VERIFIER_EVIDENCE_CHARS} characters at tests/{rel}"
+            )
         blobs.append(blob)
         seen.add(path)
         return body
@@ -374,7 +411,11 @@ def _blind_verifier_evidence(tests_dir: Path) -> list[str]:
     if contract is None or "test_paths" not in contract:
         return blobs
     selectors = contract["test_paths"]
-    if not isinstance(selectors, list) or not selectors or not all(isinstance(s, str) for s in selectors):
+    if (
+        not isinstance(selectors, list)
+        or not selectors
+        or not all(isinstance(s, str) for s in selectors)
+    ):
         raise ValueError("Invalid pytest selectors in tests/contract.json")
 
     source = tests_dir / "source"
@@ -408,8 +449,10 @@ def _blind_verifier_evidence(tests_dir: Path) -> list[str]:
             for name in selector.partition("[")[0].split("::")[1:]:
                 target = next(
                     (
-                        item for item in scope
-                        if isinstance(item, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == name
+                        item
+                        for item in scope
+                        if isinstance(item, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                        and item.name == name
                     ),
                     None,
                 )
@@ -421,13 +464,33 @@ def _blind_verifier_evidence(tests_dir: Path) -> list[str]:
             if directory == source:
                 break
             init = directory / "__init__.py"
-            if init.is_file() and init not in seen and any(directory.is_relative_to(root) for root in test_dirs):
+            if (
+                init.is_file()
+                and init not in seen
+                and any(directory.is_relative_to(root) for root in test_dirs)
+            ):
                 pending.add(init)
     return blobs
 
 
 _MAX_WORKSPACE_CONTEXT_CHARS = 56_000
-_WORKSPACE_TEXT_SUFFIXES = {".py", ".json", ".yaml", ".yml", ".toml", ".sh", ".sql", ".csv", ".txt", ".log", ".md", ".rst", ".ini", ".cfg", ".tsv"}
+_WORKSPACE_TEXT_SUFFIXES = {
+    ".py",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".sh",
+    ".sql",
+    ".csv",
+    ".txt",
+    ".log",
+    ".md",
+    ".rst",
+    ".ini",
+    ".cfg",
+    ".tsv",
+}
 
 
 def _blind_workspace_evidence(workspace: Path) -> tuple[list[str], list[str]]:
@@ -444,7 +507,12 @@ def _blind_workspace_evidence(workspace: Path) -> tuple[list[str], list[str]]:
         ),
     )
     for path in files:
-        if not path.is_file() or "__pycache__" in path.parts or path.name == "Dockerfile" or path.suffix == ".pyc":
+        if (
+            not path.is_file()
+            or "__pycache__" in path.parts
+            or path.name == "Dockerfile"
+            or path.suffix == ".pyc"
+        ):
             continue
         rel = path.relative_to(workspace)
         size = path.stat().st_size
@@ -461,7 +529,9 @@ def _blind_workspace_evidence(workspace: Path) -> tuple[list[str], list[str]]:
         if is_context:
             remaining -= len(body)
             if remaining < 0:
-                raise ValueError(f"Complete learner context exceeds {_MAX_WORKSPACE_CONTEXT_CHARS} characters at {rel}")
+                raise ValueError(
+                    f"Complete learner context exceeds {_MAX_WORKSPACE_CONTEXT_CHARS} characters at {rel}"
+                )
             context.append(f"### /workspace/{rel}\n```\n{body}\n```")
         else:
             suffix = "\n[preview truncated]" if len(body) > 3500 else ""
@@ -485,7 +555,9 @@ def run_blind_parity_judge(
 
     instruction = (bundle_dir / "instruction.md").read_text(encoding="utf-8")
     try:
-        ws_manifest, ws_snippets = _blind_workspace_evidence(resolve_bundle_workspace_dir(bundle_dir.resolve()))
+        ws_manifest, ws_snippets = _blind_workspace_evidence(
+            resolve_bundle_workspace_dir(bundle_dir.resolve())
+        )
         test_blobs = _blind_verifier_evidence(bundle_dir.resolve() / "tests")
     except (OSError, ValueError, SyntaxError, TypeError, RecursionError) as exc:
         return ParityVerdict(
@@ -524,12 +596,18 @@ def run_blind_parity_judge(
         f"## instruction.md\n```markdown\n{instruction[:12000]}\n```\n\n"
         f"## /workspace/ File Manifest (showing {min(120, len(ws_manifest))} of {len(ws_manifest)} files)\n"
         + "\n".join(f"- {m}" for m in ws_manifest[:120])
-        + ("\n\n## /workspace/ Starter File Previews\n" + "\n\n".join(ws_snippets) if ws_snippets else "")
+        + (
+            "\n\n## /workspace/ Starter File Previews\n" + "\n\n".join(ws_snippets)
+            if ws_snippets
+            else ""
+        )
         + "\n\n## Hidden Verifier (`tests/`)\n"
         + "\n\n".join(test_blobs)
     )
 
-    models_to_try = [reviewer_model] + ([fallback_reviewer_model] if fallback_reviewer_model else [])
+    models_to_try = [reviewer_model] + (
+        [fallback_reviewer_model] if fallback_reviewer_model else []
+    )
     last_err: Exception | None = None
     for rev_model in models_to_try:
         try:
@@ -603,7 +681,9 @@ def _summarize_verifier_output(combined_out: str, max_chars: int = 3600) -> str:
         return (focused[: max_chars - 600] + "\n...[truncated]...\n" + focused[-550:]).strip()
     if len(combined_out) <= max_chars:
         return combined_out.strip()
-    return (combined_out[:900] + "\n...[truncated]...\n" + combined_out[-(max_chars - 950) :]).strip()
+    return (
+        combined_out[:900] + "\n...[truncated]...\n" + combined_out[-(max_chars - 950) :]
+    ).strip()
 
 
 def _has_behavioral_diagnostic(stdout: str) -> bool:
@@ -615,7 +695,9 @@ def _has_behavioral_diagnostic(stdout: str) -> bool:
     return any(case.strip() and not _IMPORT_OR_SYNTAX_ERR_RE.search(case) for case in cases)
 
 
-def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_json: str, stdout: str) -> tuple[int, int, bool]:
+def _parse_executed_and_failed_tests(
+    junit_xml: str, details_json: str, result_json: str, stdout: str
+) -> tuple[int, int, bool]:
     """Extract `(executed_tests, failed_tests, behavioral_failure_verified)` from verifier artifacts."""
     if junit_xml.strip():
         try:
@@ -653,7 +735,11 @@ def _parse_executed_and_failed_tests(junit_xml: str, details_json: str, result_j
             if statuses:
                 outcomes = [str(v).lower() for v in statuses.values()]
                 fails = outcomes.count("failed")
-                return outcomes.count("passed") + fails, fails, fails > 0 and _has_behavioral_diagnostic(stdout)
+                return (
+                    outcomes.count("passed") + fails,
+                    fails,
+                    fails > 0 and _has_behavioral_diagnostic(stdout),
+                )
         except Exception:
             pass
 
@@ -681,9 +767,10 @@ class LocalSubprocessBackend:
     ) -> ControlTrialReceipt:
         t0 = time.perf_counter()
         ws_src = resolve_bundle_workspace_dir(bundle_dir)
-        with tempfile.TemporaryDirectory(prefix=f"ts-agent-{control_name}-") as agent_root_s, tempfile.TemporaryDirectory(
-            prefix=f"ts-ver-{control_name}-"
-        ) as ver_root_s:
+        with (
+            tempfile.TemporaryDirectory(prefix=f"ts-agent-{control_name}-") as agent_root_s,
+            tempfile.TemporaryDirectory(prefix=f"ts-ver-{control_name}-") as ver_root_s,
+        ):
             agent_ws = Path(agent_root_s) / "workspace"
             ver_ws = Path(ver_root_s) / "workspace"
             ver_tests = Path(ver_root_s) / "tests"
@@ -708,16 +795,17 @@ class LocalSubprocessBackend:
                 "WORKSPACE": str(agent_ws),
             }
             if self.python_executable:
-                env_base["PATH"] = f"{Path(self.python_executable).parent}:{env_base.get('PATH', '')}"
+                env_base["PATH"] = (
+                    f"{Path(self.python_executable).parent}:{env_base.get('PATH', '')}"
+                )
 
             if agent_script_path is not None and agent_script_path.is_file():
                 sol_copy = Path(agent_root_s) / "solution"
                 if control_name != "valid_alt_probe" and (bundle_dir / "solution").is_dir():
                     shutil.copytree(bundle_dir / "solution", sol_copy)
                 script_text = agent_script_path.read_text(encoding="utf-8")
-                rewritten = (
-                    script_text.replace("/workspace", str(agent_ws))
-                    .replace("/solution", str(sol_copy))
+                rewritten = script_text.replace("/workspace", str(agent_ws)).replace(
+                    "/solution", str(sol_copy)
                 )
                 local_script = Path(agent_root_s) / "_run_agent.sh"
                 local_script.write_text(rewritten, encoding="utf-8")
@@ -770,9 +858,21 @@ class LocalSubprocessBackend:
             rew_file = ver_logs / "reward.txt"
             raw_rew = rew_file.read_text(encoding="utf-8").strip() if rew_file.is_file() else ""
             actual = int(raw_rew) if raw_rew in {"0", "1"} else None
-            junit_txt = (ver_logs / "junit.xml").read_text(encoding="utf-8") if (ver_logs / "junit.xml").is_file() else ""
-            det_txt = (ver_logs / "details.json").read_text(encoding="utf-8") if (ver_logs / "details.json").is_file() else ""
-            res_txt = (ver_logs / "result.json").read_text(encoding="utf-8") if (ver_logs / "result.json").is_file() else ""
+            junit_txt = (
+                (ver_logs / "junit.xml").read_text(encoding="utf-8")
+                if (ver_logs / "junit.xml").is_file()
+                else ""
+            )
+            det_txt = (
+                (ver_logs / "details.json").read_text(encoding="utf-8")
+                if (ver_logs / "details.json").is_file()
+                else ""
+            )
+            res_txt = (
+                (ver_logs / "result.json").read_text(encoding="utf-8")
+                if (ver_logs / "result.json").is_file()
+                else ""
+            )
             exec_n, fail_n, beh_ok = _parse_executed_and_failed_tests(
                 junit_txt, det_txt, res_txt, (proc_v.stdout or "") + "\n" + (proc_v.stderr or "")
             )
@@ -791,7 +891,9 @@ class LocalSubprocessBackend:
                 failed_tests=fail_n,
                 behavioral_failure_verified=beh_ok,
                 wall_sec=round(time.perf_counter() - t0, 4),
-                diagnostic=((proc_v.stdout or "")[-600:] + "\n" + (proc_v.stderr or "")[-400:]).strip(),
+                diagnostic=(
+                    (proc_v.stdout or "")[-600:] + "\n" + (proc_v.stderr or "")[-400:]
+                ).strip(),
             )
 
 
@@ -852,7 +954,10 @@ class HFSandboxBackend:
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc)
-                if any(code in msg for code in ("503", "429", "502", "504", "capacity", "timeout")) and attempt < 5:
+                if (
+                    any(code in msg for code in ("503", "429", "502", "504", "capacity", "timeout"))
+                    and attempt < 5
+                ):
                     time.sleep(min(4.0 * attempt, 20.0))
                     continue
                 raise
@@ -900,7 +1005,9 @@ class HFSandboxBackend:
         if res.exit_code != 0:
             raise RuntimeError(f"Writing {remote_path} failed: {res.stderr}")
 
-    def _stage_workspace(self, sbx: Any, bundle_dir: Path, toml_data: dict[str, Any]) -> tuple[bool, bool]:
+    def _stage_workspace(
+        self, sbx: Any, bundle_dir: Path, toml_data: dict[str, Any]
+    ) -> tuple[bool, bool]:
         ws_dir = resolve_bundle_workspace_dir(bundle_dir)
         if ws_dir.is_dir():
             tar_bytes = _pack_tar_gz(ws_dir, exclude_names={"Dockerfile"})
@@ -944,7 +1051,9 @@ class HFSandboxBackend:
         network_policy: Any = {"allow": ["127.0.0.1"]}
 
         artifacts_cfg = toml_data.get("artifacts") or [{"source": "/workspace"}]
-        artifact_sources = [str(a.get("source") or "/workspace") for a in artifacts_cfg if isinstance(a, dict)]
+        artifact_sources = [
+            str(a.get("source") or "/workspace") for a in artifacts_cfg if isinstance(a, dict)
+        ]
 
         agent_sbx_id: str | None = None
         ver_sbx_id: str | None = None
@@ -963,12 +1072,18 @@ class HFSandboxBackend:
                     agent_sbx_id = getattr(sbx_a, "id", getattr(sbx_a, "host_id", None))
                     mtimes_ok, git_ok = self._stage_workspace(sbx_a, bundle_dir, toml_data)
                     if not git_ok:
-                        raise RuntimeError("Could not verify clean agent workspace before running control")
+                        raise RuntimeError(
+                            "Could not verify clean agent workspace before running control"
+                        )
 
                     if control_name != "valid_alt_probe" and (bundle_dir / "solution").is_dir():
-                        self._upload_b64_tar(sbx_a, _pack_tar_gz(bundle_dir / "solution"), "/solution")
+                        self._upload_b64_tar(
+                            sbx_a, _pack_tar_gz(bundle_dir / "solution"), "/solution"
+                        )
                     self._write_remote_file(
-                        sbx_a, "/tmp/_tasksmith_agent_step.sh", agent_script_path.read_text(encoding="utf-8")
+                        sbx_a,
+                        "/tmp/_tasksmith_agent_step.sh",
+                        agent_script_path.read_text(encoding="utf-8"),
                     )
                     exec_a = sbx_a.run(
                         "bash /tmp/_tasksmith_agent_step.sh",
@@ -977,7 +1092,12 @@ class HFSandboxBackend:
                         check=False,
                         timeout=180.0,
                     )
-                    sbx_a.run("rm -rf /solution /tmp/_tasksmith_agent_step.sh", shell=True, check=False, timeout=20.0)
+                    sbx_a.run(
+                        "rm -rf /solution /tmp/_tasksmith_agent_step.sh",
+                        shell=True,
+                        check=False,
+                        timeout=20.0,
+                    )
                     if exec_a.exit_code != 0:
                         return ControlTrialReceipt(
                             control_name=control_name,  # type: ignore[arg-type]
@@ -1004,7 +1124,13 @@ class HFSandboxBackend:
                         if pack_res.exit_code == 0 and (pack_res.stdout or "").strip():
                             out_lines = pack_res.stdout.strip().splitlines()
                             if len(out_lines) >= 2 and out_lines[0] in ("DIR", "FILE"):
-                                collected_tars.append((src_path, out_lines[0], base64.b64decode("".join(out_lines[1:]))))
+                                collected_tars.append(
+                                    (
+                                        src_path,
+                                        out_lines[0],
+                                        base64.b64decode("".join(out_lines[1:])),
+                                    )
+                                )
                 finally:
                     self._delete_sandbox_safely(sbx_a)
 
@@ -1024,37 +1150,60 @@ class HFSandboxBackend:
                     q_src = shlex.quote(src_path)
                     if src_kind == "FILE":
                         parent_dir_remote = str(Path(src_path).parent)
-                        sbx_v.run(f"rm -rf {q_src} && mkdir -p {shlex.quote(parent_dir_remote)}", shell=True, check=False, timeout=20.0)
+                        sbx_v.run(
+                            f"rm -rf {q_src} && mkdir -p {shlex.quote(parent_dir_remote)}",
+                            shell=True,
+                            check=False,
+                            timeout=20.0,
+                        )
                         self._upload_b64_tar(sbx_v, raw_bytes, parent_dir_remote)
                     else:
-                        sbx_v.run(f"rm -rf {q_src} && mkdir -p {q_src}", shell=True, check=False, timeout=20.0)
+                        sbx_v.run(
+                            f"rm -rf {q_src} && mkdir -p {q_src}",
+                            shell=True,
+                            check=False,
+                            timeout=20.0,
+                        )
                         self._upload_b64_tar(sbx_v, raw_bytes, src_path)
 
                 # Ensure pytest exists or install stdlib shim if needed
-                has_pytest = sbx_v.run("python3 -I -c 'import pytest'", shell=True, check=False, timeout=15.0)
+                has_pytest = sbx_v.run(
+                    "python3 -I -c 'import pytest'", shell=True, check=False, timeout=15.0
+                )
                 if has_pytest.exit_code != 0:
                     sp = sbx_v.run(
-                        "python3 -I -c 'import os, sys; ps=[p for p in sys.path if p.endswith((\"site-packages\",\"dist-packages\")) and os.path.isdir(p)]; print(ps[0] if ps else \"/workspace\")'",
+                        'python3 -I -c \'import os, sys; ps=[p for p in sys.path if p.endswith(("site-packages","dist-packages")) and os.path.isdir(p)]; print(ps[0] if ps else "/workspace")\'',
                         shell=True,
                         check=False,
                         timeout=15.0,
                     )
                     target_sp = (sp.stdout or "/workspace").strip().splitlines()[-1]
-                    self._write_remote_file(sbx_v, f"{target_sp}/pytest.py", _STDLIB_PYTEST_SHIM, mode="644")
+                    self._write_remote_file(
+                        sbx_v, f"{target_sp}/pytest.py", _STDLIB_PYTEST_SHIM, mode="644"
+                    )
 
                 self._upload_b64_tar(sbx_v, _pack_tar_gz(bundle_dir / "tests"), "/tests")
-                sbx_v.run("chmod +x /tests/test.sh && mkdir -p /logs/verifier", shell=True, check=False, timeout=15.0)
+                sbx_v.run(
+                    "chmod +x /tests/test.sh && mkdir -p /logs/verifier",
+                    shell=True,
+                    check=False,
+                    timeout=15.0,
+                )
 
-                ver_exec = sbx_v.run("bash /tests/test.sh", shell=True, cwd="/workspace", check=False, timeout=180.0)
-                rew_res = sbx_v.run("cat /logs/verifier/reward.txt", shell=True, check=False, timeout=15.0)
+                ver_exec = sbx_v.run(
+                    "bash /tests/test.sh", shell=True, cwd="/workspace", check=False, timeout=180.0
+                )
+                rew_res = sbx_v.run(
+                    "cat /logs/verifier/reward.txt", shell=True, check=False, timeout=15.0
+                )
                 raw_rew = (rew_res.stdout or "").strip() if rew_res.exit_code == 0 else ""
                 actual = int(raw_rew) if raw_rew in {"0", "1"} else None
 
                 artifacts_out = sbx_v.run(
                     "python3 -c 'import json, pathlib; d={}; "
-                    "[d.__setitem__(n, pathlib.Path(\"/logs/verifier/\"+n).read_text(errors=\"ignore\")[:32000]) "
-                    "for n in (\"junit.xml\",\"results.xml\",\"details.json\",\"result.json\",\"stdout.txt\",\"stderr.txt\") "
-                    "if pathlib.Path(\"/logs/verifier/\"+n).is_file()]; print(json.dumps(d))'",
+                    '[d.__setitem__(n, pathlib.Path("/logs/verifier/"+n).read_text(errors="ignore")[:32000]) '
+                    'for n in ("junit.xml","results.xml","details.json","result.json","stdout.txt","stderr.txt") '
+                    'if pathlib.Path("/logs/verifier/"+n).is_file()]; print(json.dumps(d))\'',
                     shell=True,
                     check=False,
                     timeout=20.0,
@@ -1074,7 +1223,11 @@ class HFSandboxBackend:
                     + (ver_exec.stderr or "")
                     + "\n"
                     + art_map.get("stderr.txt", "")
-                    + ("\nRESULT_JSON:" + art_map["result.json"] if "result.json" in art_map else "")
+                    + (
+                        "\nRESULT_JSON:" + art_map["result.json"]
+                        if "result.json" in art_map
+                        else ""
+                    )
                 )
                 exec_n, fail_n, beh_ok = _parse_executed_and_failed_tests(
                     art_map.get("junit.xml") or art_map.get("results.xml", ""),
@@ -1136,9 +1289,13 @@ def run_five_control_gate(
     known_wrong_sh = bundle_dir / "probes" / "known_wrong.sh"
     valid_alt_sh = bundle_dir / "probes" / "valid_alternative.sh"
     if not known_wrong_sh.is_file():
-        static_issues.append("Missing required behavioral counterexample probe: probes/known_wrong.sh")
+        static_issues.append(
+            "Missing required behavioral counterexample probe: probes/known_wrong.sh"
+        )
     if not valid_alt_sh.is_file():
-        static_issues.append("Missing required alternative-implementation probe: probes/valid_alternative.sh")
+        static_issues.append(
+            "Missing required alternative-implementation probe: probes/valid_alternative.sh"
+        )
 
     bundle_sha = compute_bundle_sha256(bundle_dir)
     if static_issues:

@@ -1,33 +1,47 @@
-[build-system]
-requires = ["hatchling>=1.24.0"]
-build-backend = "hatchling.build"
-
 [project]
 name = "tasksmith"
 version = "0.1.0"
-description = "Seed intake, two-track complexity evolution, cross-family blind parity gate, and two-stage RL calibration for Harbor agent tasks."
+description = "Generate verifiable Harbor coding tasks from pull requests."
 readme = "README.md"
-license = { text = "Apache-2.0" }
-requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Hugging Face" }
+    { name = "adithya-s-k", email = "adithyaskolavi@gmail.com" }
 ]
-dependencies = [
-    "numpy>=1.26.0",
-    "pydantic>=2.7.0",
+requires-python = ">=3.12"
+keywords = [
+    "coding-agents",
+    "evaluation",
+    "harbor",
+    "reinforcement-learning",
 ]
+classifiers = [
+    "Development Status :: 1 - Planning",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["numpy>=1.26.0", "pydantic>=2.7.0"]
 
 [project.optional-dependencies]
-sandbox = [
-    "huggingface_hub>=2.5.0",
-]
-dev = [
-    "pytest>=8.0.0",
-    "ruff>=0.6.0",
-]
+sandbox = ["huggingface_hub>=2.5.0"]
+dev = ["pytest>=9.0.3", "ruff>=0.15.12"]
 
 [project.scripts]
 tasksmith = "tasksmith.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/huggingface/tasksmith"
+Repository = "https://github.com/huggingface/tasksmith"
+Issues = "https://github.com/huggingface/tasksmith/issues"
+
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tasksmith"]
@@ -45,15 +59,22 @@ include = [
     "/LICENSE",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+    "ruff>=0.15.12",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-ra"
 
 [tool.ruff]
-line-length = 110
-target-version = "py311"
+line-length = 100
+target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
-ignore = ["E501"]
-
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]
+ignore = [
+    "E501", # line length is the formatter's job
+]

@@ -289,7 +289,9 @@ class RolloutAttempt(StrictModel):
         if self.verified_grade is None:
             return self
         if self.error or not self.valid:
-            raise ValueError("A verified grade requires a valid verifier result. Use trace_error for capture failures.")
+            raise ValueError(
+                "A verified grade requires a valid verifier result. Use trace_error for capture failures."
+            )
         if self.reward is not None and self.reward != self.verified_grade:
             raise ValueError("Reward disagrees with verified_grade")
         solved = self.verified_grade == 1

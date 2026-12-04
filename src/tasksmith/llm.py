@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -219,10 +220,8 @@ class RouterLLMClient:
                 return result
             except urllib.error.HTTPError as exc:
                 err_body = ""
-                try:
+                with contextlib.suppress(Exception):
                     err_body = redact_secrets(exc.read().decode("utf-8", errors="replace")[:500])
-                except Exception:
-                    pass
                 # If reasoning_effort isn't supported by a model, retry once without extra_body
                 if exc.code in (400, 422) and extra_body and "reasoning_effort" in extra_body:
                     stripped = {k: v for k, v in extra_body.items() if k != "reasoning_effort"}

@@ -138,7 +138,11 @@ def test_two_stage_k2_to_k8_calibration_and_cli(tmp_path: Path) -> None:
     assert eff["rollout_savings_fraction"] == pytest.approx(6 / 32, abs=1e-4)
 
     # Verify pipectl events contain zero cost fields and valid schema keys
-    ev_lines = [json.loads(ln) for ln in writer.event_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ev_lines = [
+        json.loads(ln)
+        for ln in writer.event_file.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
     assert len(ev_lines) >= 4
     for ev in ev_lines:
         assert ev["v"] == 1
@@ -174,9 +178,15 @@ def test_sparse_receipts_keep_their_slots_and_errors_out_of_denominators(tmp_pat
         "null": {0: 1.0, 1: None, 2: 0.0, 3: 1.0},
     }
     rows = [
-        RolloutAttempt(task_id=tid, slot=slot, reward=reward, solved=reward == 1,
-                       error="capture failed" if (tid, slot) == ("error", 2) else None)
-        for tid, slots in patterns.items() for slot, reward in reversed(slots.items())
+        RolloutAttempt(
+            task_id=tid,
+            slot=slot,
+            reward=reward,
+            solved=reward == 1,
+            error="capture failed" if (tid, slot) == ("error", 2) else None,
+        )
+        for tid, slots in patterns.items()
+        for slot, reward in reversed(slots.items())
     ]
     inp, out = tmp_path / "attempts.jsonl", tmp_path / "report.json"
     inp.write_text("\n".join(row.model_dump_json() for row in rows))
@@ -203,11 +213,13 @@ def test_online_receipt_identity_and_incomplete_parent_comparison() -> None:
     def wrong_slot(tid: str, slot: int, stage: str) -> RolloutAttempt:
         return RolloutAttempt(task_id=tid, slot=0, reward=0, solved=False)
 
-    with pytest.raises(ValueError, match="expected .*slot 1"):
+    with pytest.raises(ValueError, match=r"expected .*slot 1"):
         run_two_stage_calibration(["child"], wrong_slot)
     summary, _ = run_two_stage_calibration(
-        ["child"], lambda tid, slot, stage: RolloutAttempt(task_id=tid, slot=slot, reward=0),
-        parent_by_task={"child": "parent"}, parent_pass_rates={"parent": 1.0},
+        ["child"],
+        lambda tid, slot, stage: RolloutAttempt(task_id=tid, slot=slot, reward=0),
+        parent_by_task={"child": "parent"},
+        parent_pass_rates={"parent": 1.0},
         parent_valid_counts={"parent": 2},
     )
     assert summary.all_fail_count == 1
@@ -219,19 +231,49 @@ def test_behavioral_grades_and_solution_index_survive_capture_rejection(tmp_path
     solution = {"ref": "private/output.tar.gz", "sha256": "a" * 64}
     # The archived easy task was dropped at the screen. Its later solved slot still belongs in the index.
     rows = [
-        {"task_id": "easy", "slot": slot, "verified_grade": 1, "trace_error": "tokens unavailable",
-         "solution": solution if slot == 2 else None}
+        {
+            "task_id": "easy",
+            "slot": slot,
+            "verified_grade": 1,
+            "trace_error": "tokens unavailable",
+            "solution": solution if slot == 2 else None,
+        }
         for slot in range(3)
     ] + [
         {"task_id": "mixed", "slot": 0, "verified_grade": 0, "trace_error": "tokens unavailable"},
-        {"task_id": "mixed", "slot": 1, "verified_grade": 1, "trace_valid": False, "solution": solution},
+        {
+            "task_id": "mixed",
+            "slot": 1,
+            "verified_grade": 1,
+            "trace_valid": False,
+            "solution": solution,
+        },
         {"task_id": "mixed", "slot": 2, "verified_grade": 1, "trace_valid": True, "turns": 9},
-        {"task_id": "ungraded", "slot": 0, "valid": False, "solved": True, "error": "verifier missing"},
+        {
+            "task_id": "ungraded",
+            "slot": 0,
+            "valid": False,
+            "solved": True,
+            "error": "verifier missing",
+        },
     ]
-    attempts, report, index = (tmp_path / name for name in ("in.jsonl", "out.json", "solutions.jsonl"))
+    attempts, report, index = (
+        tmp_path / name for name in ("in.jsonl", "out.json", "solutions.jsonl")
+    )
     attempts.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    cli_main(["calibrate", "--attempts", str(attempts), "--k-full", "3", "--output", str(report),
-              "--solutions-output", str(index)])
+    cli_main(
+        [
+            "calibrate",
+            "--attempts",
+            str(attempts),
+            "--k-full",
+            "3",
+            "--output",
+            str(report),
+            "--solutions-output",
+            str(index),
+        ]
+    )
     data = json.loads(report.read_text())
     records = {row["task_id"]: row for row in data["summary"]["records"]}
     mixed = records["mixed"]
@@ -246,11 +288,17 @@ def test_behavioral_grades_and_solution_index_survive_capture_rejection(tmp_path
     assert data["k2_screen_efficiency"]["valid_rollouts"] == 6
 
 
-@pytest.mark.parametrize("fields", [
-    {"verified_grade": True}, {"verified_grade": 2}, {"verified_grade": 1, "error": "verifier failed"},
-    {"verified_grade": 1, "reward": 0}, {"verified_grade": 0, "solved": True},
-    {"verified_grade": 1, "trace_valid": True, "trace_error": "tokens unavailable"},
-])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"verified_grade": True},
+        {"verified_grade": 2},
+        {"verified_grade": 1, "error": "verifier failed"},
+        {"verified_grade": 1, "reward": 0},
+        {"verified_grade": 0, "solved": True},
+        {"verified_grade": 1, "trace_valid": True, "trace_error": "tokens unavailable"},
+    ],
+)
 def test_malformed_grade_receipts(fields: dict) -> None:
     with pytest.raises(ValueError):
         RolloutAttempt(task_id="sample", slot=0, **fields)

@@ -74,7 +74,9 @@ def _first_stmt_after_docstring(body: list[ast.stmt]) -> int:
     return body[0].lineno
 
 
-def index_python_symbols(tree_root: Path, source_subdirs: Sequence[str] | None = None) -> list[PythonSymbolInfo]:
+def index_python_symbols(
+    tree_root: Path, source_subdirs: Sequence[str] | None = None
+) -> list[PythonSymbolInfo]:
     """Parse Python files in `tree_root` and index top-level functions and class methods."""
     symbols: list[PythonSymbolInfo] = []
     py_files: list[Path] = []
@@ -87,8 +89,12 @@ def index_python_symbols(tree_root: Path, source_subdirs: Sequence[str] | None =
                 py_files.append(sp)
     else:
         py_files = [
-            p for p in sorted(tree_root.rglob("*.py"))
-            if "tests" not in p.parts and "docs" not in p.parts and "benchmarks" not in p.parts and "__pycache__" not in p.parts
+            p
+            for p in sorted(tree_root.rglob("*.py"))
+            if "tests" not in p.parts
+            and "docs" not in p.parts
+            and "benchmarks" not in p.parts
+            and "__pycache__" not in p.parts
         ]
 
     for py_file in py_files:
@@ -119,7 +125,10 @@ def index_python_symbols(tree_root: Path, source_subdirs: Sequence[str] | None =
                 )
             elif isinstance(node, ast.ClassDef):
                 for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.end_lineno:
+                    if (
+                        isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and item.end_lineno
+                    ):
                         if item.name in {"__repr__", "__str__", "__hash__"}:
                             continue
                         # Skip property/Init trivial 1-liners
@@ -142,7 +151,9 @@ def index_python_symbols(tree_root: Path, source_subdirs: Sequence[str] | None =
     return symbols
 
 
-def find_changed_files_and_lines(defective_root: Path, head_root: Path, rel_paths: Sequence[str]) -> dict[str, set[int]]:
+def find_changed_files_and_lines(
+    defective_root: Path, head_root: Path, rel_paths: Sequence[str]
+) -> dict[str, set[int]]:
     """Return `{rel_path: set_of_changed_1based_head_linenos}` between defective workspace and untouched head."""
     changed: dict[str, set[int]] = {}
     for rel in rel_paths:
@@ -151,7 +162,9 @@ def find_changed_files_and_lines(defective_root: Path, head_root: Path, rel_path
         if not hp.is_file():
             continue
         h_lines = hp.read_text(encoding="utf-8", errors="ignore").splitlines()
-        d_lines = dp.read_text(encoding="utf-8", errors="ignore").splitlines() if dp.is_file() else []
+        d_lines = (
+            dp.read_text(encoding="utf-8", errors="ignore").splitlines() if dp.is_file() else []
+        )
         if h_lines == d_lines:
             continue
         sm = difflib.SequenceMatcher(None, d_lines, h_lines)
@@ -204,11 +217,15 @@ def discover_coupled_subgraph(
     anchor_callees = {c for s in anchors for c in s.calls}
     anchor_files = {s.rel_path for s in anchors} | set(module_level_changed_files)
 
-    #Also extract identifiers modified in module-level diffs (e.g., regex tables like SQL_REGEX in keywords.py!)
+    # Also extract identifiers modified in module-level diffs (e.g., regex tables like SQL_REGEX in keywords.py!)
     module_tokens: set[str] = set()
     for rel in module_level_changed_files:
         h_txt = (head_root / rel).read_text(encoding="utf-8", errors="ignore")
-        d_txt = (defective_root / rel).read_text(encoding="utf-8", errors="ignore") if (defective_root / rel).is_file() else ""
+        d_txt = (
+            (defective_root / rel).read_text(encoding="utf-8", errors="ignore")
+            if (defective_root / rel).is_file()
+            else ""
+        )
         for ln in difflib.unified_diff(d_txt.splitlines(), h_txt.splitlines(), n=2):
             if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
                 for tok in ast_like_identifiers(ln):
@@ -248,7 +265,9 @@ def discover_coupled_subgraph(
         # References module-level constant/symbol from a module-level PR diff
         if module_tokens:
             sym_src = "\n".join(
-                (head_root / sym.rel_path).read_text(encoding="utf-8", errors="ignore").splitlines()[sym.lineno - 1 : sym.end_lineno]
+                (head_root / sym.rel_path)
+                .read_text(encoding="utf-8", errors="ignore")
+                .splitlines()[sym.lineno - 1 : sym.end_lineno]
             )
             overlap_toks = sum(1 for t in module_tokens if len(t) >= 4 and t in sym_src)
             if overlap_toks:
@@ -282,6 +301,7 @@ def discover_coupled_subgraph(
 
 def ast_like_identifiers(line: str) -> list[str]:
     import re
+
     return re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", line)
 
 
@@ -306,7 +326,9 @@ def ablate_symbols_in_file(source_text: str, symbols_in_file: Sequence[PythonSym
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.end_lineno:
                     qname = target_keys.get((node.name, item.name))
                     if qname is not None:
-                        spans.append((_first_stmt_after_docstring(item.body), item.end_lineno, qname))
+                        spans.append(
+                            (_first_stmt_after_docstring(item.body), item.end_lineno, qname)
+                        )
 
     if not spans:
         return source_text
@@ -317,8 +339,12 @@ def ablate_symbols_in_file(source_text: str, symbols_in_file: Sequence[PythonSym
         if start_idx < 0 or start_idx >= len(lines) or b_end > len(lines):
             continue
         first_body_line = lines[start_idx]
-        indent = first_body_line[: len(first_body_line) - len(first_body_line.lstrip(" \t"))] or "    "
-        lines[start_idx:b_end] = [f'{indent}raise NotImplementedError("Subgraph reconstruction required: {qname}")\n']
+        indent = (
+            first_body_line[: len(first_body_line) - len(first_body_line.lstrip(" \t"))] or "    "
+        )
+        lines[start_idx:b_end] = [
+            f'{indent}raise NotImplementedError("Subgraph reconstruction required: {qname}")\n'
+        ]
     updated = "".join(lines)
     ast.parse(updated)
     return updated
@@ -356,14 +382,18 @@ def materialize_parent_trees(parent_dir: Path) -> tuple[Path, Path, list[str], d
         source_roots = [
             p.name
             for p in sorted(defective_ws.iterdir())
-            if p.is_dir() and not p.name.startswith(".") and p.name not in {"tests", "docs", "context"}
+            if p.is_dir()
+            and not p.name.startswith(".")
+            and p.name not in {"tests", "docs", "context"}
         ]
     return defective_ws, head_ws, source_roots, toml_data
 
 
 def build_merged_head_tree(parent_dir: Path, base_head_ws: Path, dest_dir: Path) -> Path:
     """Construct the exact untouched merged human head tree by overlaying `solution/reference` onto `base_head_ws`."""
-    shutil.copytree(base_head_ws, dest_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+    shutil.copytree(
+        base_head_ws, dest_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git")
+    )
     ref_dir = parent_dir / "solution" / "reference"
     if ref_dir.is_dir():
         for p in sorted(ref_dir.rglob("*")):
@@ -375,11 +405,15 @@ def build_merged_head_tree(parent_dir: Path, base_head_ws: Path, dest_dir: Path)
     return dest_dir
 
 
-def _prepare_harbor_separate_verifier_base(parent_dir: Path, child_dir: Path, child_task_id: str) -> Path:
+def _prepare_harbor_separate_verifier_base(
+    parent_dir: Path, child_dir: Path, child_task_id: str
+) -> Path:
     """Copy a Track 1 parent into `child_dir` using Harbor's prebuilt-image upload layout (`environment/` without `Dockerfile`)."""
     if child_dir.exists():
         shutil.rmtree(child_dir)
-    shutil.copytree(parent_dir, child_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+    shutil.copytree(
+        parent_dir, child_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git")
+    )
 
     # Convert `environment/Dockerfile` + `environment/source` -> direct `environment/` upload into `/workspace`
     env_dir = child_dir / "environment"
@@ -393,7 +427,9 @@ def _prepare_harbor_separate_verifier_base(parent_dir: Path, child_dir: Path, ch
             workspace = env_dir / name
             break
     if docker_image:
-        if (env_dir / "docker-compose.yaml").exists() or (workspace / "docker-compose.yaml").exists():
+        if (env_dir / "docker-compose.yaml").exists() or (
+            workspace / "docker-compose.yaml"
+        ).exists():
             raise ValueError("A compose definition cannot be used as a prebuilt workspace overlay")
         if workspace != env_dir:
             tmp_env = child_dir / "_env_upload_tmp"
@@ -411,12 +447,16 @@ def _prepare_harbor_separate_verifier_base(parent_dir: Path, child_dir: Path, ch
     new_qname = f"{prefix}/{child_task_id}"
     toml_text = toml_text.replace(f'name = "{old_name}"', f'name = "{new_qname}"', 1)
     if 'workdir = "' not in toml_text and "[environment]" in toml_text:
-        toml_text = toml_text.replace("[environment]\n", '[environment]\nworkdir = "/workspace"\n', 1)
+        toml_text = toml_text.replace(
+            "[environment]\n", '[environment]\nworkdir = "/workspace"\n', 1
+        )
     toml_path.write_text(toml_text, encoding="utf-8")
     return workspace
 
 
-def _write_untouched_human_solution(child_dir: Path, head_ws: Path, rel_files: Sequence[str]) -> None:
+def _write_untouched_human_solution(
+    child_dir: Path, head_ws: Path, rel_files: Sequence[str]
+) -> None:
     """Populate `solution/reference/` and `solution/solve.sh` exclusively from untouched human `head_ws` bytes."""
     sol_dir = child_dir / "solution"
     if sol_dir.exists():
@@ -428,7 +468,9 @@ def _write_untouched_human_solution(child_dir: Path, head_ws: Path, rel_files: S
     for rel in sorted(set(rel_files)):
         src_file = head_ws / rel
         if not src_file.is_file():
-            raise FileNotFoundError(f"Untouched human reference file missing in head_ws: {src_file}")
+            raise FileNotFoundError(
+                f"Untouched human reference file missing in head_ws: {src_file}"
+            )
         dst_file = ref_dir / rel
         dst_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_file, dst_file)
@@ -442,7 +484,9 @@ def _write_untouched_human_solution(child_dir: Path, head_ws: Path, rel_files: S
     solve_sh.chmod(0o755)
 
 
-def _find_upstream_tests_mentioning(head_ws: Path, func_names: set[str], existing_test_paths: Sequence[str]) -> list[str]:
+def _find_upstream_tests_mentioning(
+    head_ws: Path, func_names: set[str], existing_test_paths: Sequence[str]
+) -> list[str]:
     """Find up to 2 additional offline upstream pytest files in `head_ws/tests` that call newly ablated functions."""
     tests_root = head_ws / "tests"
     if not tests_root.is_dir() or not func_names:
@@ -455,7 +499,10 @@ def _find_upstream_tests_mentioning(head_ws: Path, func_names: set[str], existin
             continue
         txt = tf.read_text(encoding="utf-8", errors="ignore")
         # Skip tests requiring network, hypothesis, or external fixtures
-        if any(bad in txt for bad in ("socket.", "urllib", "requests.", "hypothesis", "pytest.importorskip")):
+        if any(
+            bad in txt
+            for bad in ("socket.", "urllib", "requests.", "hypothesis", "pytest.importorskip")
+        ):
             continue
         hits = sum(1 for fn in func_names if f"{fn}(" in txt or f".{fn}(" in txt)
         if hits > 0 and tf.stat().st_size <= 35_000:
@@ -491,8 +538,7 @@ def _ensure_package_artifacts_and_submitted_files(
         desired = [f"/workspace/{sr.strip('/')}" for sr in source_roots]
         existing_srcs = [str(a.get("source") or "") for a in arts if isinstance(a, dict)]
         needs_widen = any(
-            not any(d == ex or ex.rstrip("/") == d for ex in existing_srcs)
-            for d in desired
+            not any(d == ex or ex.rstrip("/") == d for ex in existing_srcs) for d in desired
         )
         if needs_widen and "[[artifacts]]" in toml_txt:
             head_part = toml_txt.split("[[artifacts]]", 1)[0].rstrip() + "\n\n"
@@ -544,7 +590,9 @@ def evolve_track1_bundle(
 
     parent_dir = parent_dir.resolve()
     child_task_id = child_dir.name
-    traj = TrajectoryLogger(trajectory_path or (child_dir.parent / "trajectories" / f"{child_task_id}.jsonl"))
+    traj = TrajectoryLogger(
+        trajectory_path or (child_dir.parent / "trajectories" / f"{child_task_id}.jsonl")
+    )
 
     op_spec = load_operator_pack(
         "track1",
@@ -609,7 +657,9 @@ def _evolve_track1_with_head(
     # Determine changed files in original PR
     orig_ref_dir = parent_dir / "solution" / "reference"
     orig_changed_rels = (
-        sorted(p.relative_to(orig_ref_dir).as_posix() for p in orig_ref_dir.rglob("*") if p.is_file())
+        sorted(
+            p.relative_to(orig_ref_dir).as_posix() for p in orig_ref_dir.rglob("*") if p.is_file()
+        )
         if orig_ref_dir.is_dir()
         else sorted(find_changed_files_and_lines(defective_ws, head_ws, source_roots).keys())
     )
@@ -637,7 +687,9 @@ def _evolve_track1_with_head(
                 continue
             prev_ws_text = (ws_dir / sym.rel_path).read_text(encoding="utf-8")
             prev_toml = (child_dir / "task.toml").read_text(encoding="utf-8")
-            prev_con = contract_path.read_text(encoding="utf-8") if contract_path.is_file() else None
+            prev_con = (
+                contract_path.read_text(encoding="utf-8") if contract_path.is_file() else None
+            )
 
             trial_syms_in_file = [s for s in [*ablated_symbols, sym] if s.rel_path == sym.rel_path]
             base_for_file = (defective_ws / sym.rel_path).read_text(encoding="utf-8")
@@ -662,9 +714,13 @@ def _evolve_track1_with_head(
                 if sym.rel_path != trel:
                     p_lines.append(f"cp /solution/reference/{trel} /workspace/{trel}")
                 else:
-                    head_with_sym_ablated = ablate_symbols_in_file((head_ws / trel).read_text(encoding="utf-8"), [sym])
-                    eof_tag = f"EOF_TS_{ abs(hash(trel)) % 100000 }"
-                    p_lines.append(f"cat <<'{eof_tag}' > /workspace/{trel}\n{head_with_sym_ablated.rstrip()}\n{eof_tag}")
+                    head_with_sym_ablated = ablate_symbols_in_file(
+                        (head_ws / trel).read_text(encoding="utf-8"), [sym]
+                    )
+                    eof_tag = f"EOF_TS_{abs(hash(trel)) % 100000}"
+                    p_lines.append(
+                        f"cat <<'{eof_tag}' > /workspace/{trel}\n{head_with_sym_ablated.rstrip()}\n{eof_tag}"
+                    )
             partial_script_body = "\n".join(p_lines) + "\n"
             tmp_partial.write_text(partial_script_body, encoding="utf-8")
             tmp_partial.chmod(0o755)
@@ -679,7 +735,11 @@ def _evolve_track1_with_head(
 
             # If existing tests didn't exercise `sym` (actual_reward==1), try adding 1 upstream test file covering `sym`
             added_test_path = None
-            if not partial_res.passed and partial_res.actual_reward == 1 and contract_path.is_file():
+            if (
+                not partial_res.passed
+                and partial_res.actual_reward == 1
+                and contract_path.is_file()
+            ):
                 con_data = json.loads(contract_path.read_text(encoding="utf-8"))
                 extra_tpaths = _find_upstream_tests_mentioning(
                     head_ws,
@@ -687,8 +747,12 @@ def _evolve_track1_with_head(
                     con_data.get("test_paths") or [],
                 )
                 if extra_tpaths:
-                    con_data["test_paths"] = list(dict.fromkeys([*(con_data.get("test_paths") or []), extra_tpaths[0]]))
-                    contract_path.write_text(json.dumps(con_data, indent=2) + "\n", encoding="utf-8")
+                    con_data["test_paths"] = list(
+                        dict.fromkeys([*(con_data.get("test_paths") or []), extra_tpaths[0]])
+                    )
+                    contract_path.write_text(
+                        json.dumps(con_data, indent=2) + "\n", encoding="utf-8"
+                    )
                     probe_oracle = sandbox_backend.run_separate_verifier_trial(
                         child_dir,
                         control_name="oracle",
@@ -696,12 +760,18 @@ def _evolve_track1_with_head(
                         expected_reward=1,
                     )
                     rj = _extract_result_json_from_diag(probe_oracle.diagnostic)
-                    if probe_oracle.passed or (rj and rj.get("returncode") == 0 and rj.get("statuses")):
+                    if probe_oracle.passed or (
+                        rj and rj.get("returncode") == 0 and rj.get("statuses")
+                    ):
                         if not probe_oracle.passed and rj:
                             con_data["expected_passes"] = sorted(
-                                k for k, v in (rj.get("statuses") or {}).items() if str(v).lower() == "passed"
+                                k
+                                for k, v in (rj.get("statuses") or {}).items()
+                                if str(v).lower() == "passed"
                             )
-                            contract_path.write_text(json.dumps(con_data, indent=2) + "\n", encoding="utf-8")
+                            contract_path.write_text(
+                                json.dumps(con_data, indent=2) + "\n", encoding="utf-8"
+                            )
                         tmp_partial.write_text(partial_script_body, encoding="utf-8")
                         tmp_partial.chmod(0o755)
                         partial_res = sandbox_backend.run_separate_verifier_trial(
@@ -726,12 +796,16 @@ def _evolve_track1_with_head(
                     ablated_symbols.append(sym)
                     if added_test_path is not None:
                         added_test_paths.append(added_test_path)
-                    necessity_controls.append({
-                        "symbol": f"{sym.rel_path}:{sym.qualname}",
-                        "probe_sha256": hashlib.sha256(partial_script_body.encode()).hexdigest(),
-                        "partial_oracle": partial_res.model_dump(),
-                        "noop": noop_chk.model_dump(),
-                    })
+                    necessity_controls.append(
+                        {
+                            "symbol": f"{sym.rel_path}:{sym.qualname}",
+                            "probe_sha256": hashlib.sha256(
+                                partial_script_body.encode()
+                            ).hexdigest(),
+                            "partial_oracle": partial_res.model_dump(),
+                            "noop": noop_chk.model_dump(),
+                        }
+                    )
                     touched_rels = trial_touched
                     verified_partial_probe_script = partial_script_body
                     continue
@@ -757,21 +831,42 @@ def _evolve_track1_with_head(
     diff_chunks: list[str] = []
     ref_snippets: list[str] = []
     for rel in touched_rels:
-        d_lines = (ws_dir / rel).read_text(encoding="utf-8", errors="ignore").splitlines() if (ws_dir / rel).is_file() else []
+        d_lines = (
+            (ws_dir / rel).read_text(encoding="utf-8", errors="ignore").splitlines()
+            if (ws_dir / rel).is_file()
+            else []
+        )
         h_lines = (head_ws / rel).read_text(encoding="utf-8", errors="ignore").splitlines()
-        udiff = "\n".join(difflib.unified_diff(d_lines, h_lines, fromfile=f"starter/{rel}", tofile=f"oracle_head/{rel}", lineterm="", n=3))
+        udiff = "\n".join(
+            difflib.unified_diff(
+                d_lines,
+                h_lines,
+                fromfile=f"starter/{rel}",
+                tofile=f"oracle_head/{rel}",
+                lineterm="",
+                n=3,
+            )
+        )
         diff_chunks.append(udiff[:6000])
-        ref_snippets.append(f"### Untouched Human Reference `{rel}`\n```python\n" + "\n".join(h_lines)[:7000] + "\n```")
+        ref_snippets.append(
+            f"### Untouched Human Reference `{rel}`\n```python\n"
+            + "\n".join(h_lines)[:7000]
+            + "\n```"
+        )
 
     test_evidence: list[str] = []
     if (child_dir / "tests" / "contract.json").is_file():
         con_d = json.loads((child_dir / "tests" / "contract.json").read_text(encoding="utf-8"))
         test_evidence.append(f"Selected pytest targets: {json.dumps(con_d.get('test_paths'))}")
-        test_evidence.append(f"Expected passing test IDs: {json.dumps(con_d.get('expected_passes'))}")
+        test_evidence.append(
+            f"Expected passing test IDs: {json.dumps(con_d.get('expected_passes'))}"
+        )
         for tp in (con_d.get("test_paths") or [])[:3]:
             tfile = head_ws / tp.split("::", 1)[0]
             if tfile.is_file():
-                test_evidence.append(f"### Upstream Test `{tp.split('::', 1)[0]}`\n```python\n{tfile.read_text(encoding='utf-8', errors='ignore')[:6000]}\n```")
+                test_evidence.append(
+                    f"### Upstream Test `{tp.split('::', 1)[0]}`\n```python\n{tfile.read_text(encoding='utf-8', errors='ignore')[:6000]}\n```"
+                )
     elif (child_dir / "tests" / "test_outputs.py").is_file():
         test_evidence.append(
             f"### tests/test_outputs.py\n```python\n{(child_dir / 'tests' / 'test_outputs.py').read_text(encoding='utf-8')[:8000]}\n```"
@@ -805,7 +900,9 @@ def _evolve_track1_with_head(
         f"Ablated / modified files: {json.dumps(touched_rels)}\n"
         f"Newly ablated coupled symbols (Rung 2/3): {json.dumps([f'{s.rel_path}:{s.qualname}' for s in ablated_symbols])}\n\n"
         f"## Original Parent `instruction.md` (to de-hint & evolve)\n```markdown\n{parent_inst[:4000]}\n```\n\n"
-        "## Starter-vs-Oracle Unified Diff\n```diff\n" + "\n\n".join(diff_chunks) + "\n```\n\n"
+        "## Starter-vs-Oracle Unified Diff\n```diff\n"
+        + "\n\n".join(diff_chunks)
+        + "\n```\n\n"
         + "\n\n".join(ref_snippets[:3])
         + "\n\n## Upstream Verifier Evidence\n"
         + "\n\n".join(test_evidence)
@@ -874,18 +971,26 @@ def _evolve_track1_with_head(
             break
 
         # Snapshot mutable Track 1 artifacts (`instruction.md`, `context/*`, `probes/*`) for bounded repair
-        cur_inst = (child_dir / "instruction.md").read_text(encoding="utf-8") if (child_dir / "instruction.md").is_file() else ""
+        cur_inst = (
+            (child_dir / "instruction.md").read_text(encoding="utf-8")
+            if (child_dir / "instruction.md").is_file()
+            else ""
+        )
         ctx_blocks: list[str] = []
         if (ws_dir / "context").is_dir():
             for cp in sorted((ws_dir / "context").rglob("*")):
                 if cp.is_file():
                     rel_c = cp.relative_to(ws_dir).as_posix()
-                    ctx_blocks.append(f"<<<FILE: {rel_c}>>>\n{cp.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>")
+                    ctx_blocks.append(
+                        f"<<<FILE: {rel_c}>>>\n{cp.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>"
+                    )
         probe_blocks: list[str] = []
         for pname in ("probes/known_wrong.sh", "probes/valid_alternative.sh"):
             pp = child_dir / pname
             if pp.is_file():
-                probe_blocks.append(f"<<<FILE: {pname}>>>\n{pp.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>")
+                probe_blocks.append(
+                    f"<<<FILE: {pname}>>>\n{pp.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>"
+                )
 
         repair_msg = (
             f"Gate check FAILED at stage `{last_receipt.failure_stage}` (round {repair_round + 1}/{max_repairs}).\n"

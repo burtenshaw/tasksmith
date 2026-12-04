@@ -12,12 +12,15 @@ Enforces:
 from __future__ import annotations
 
 import ast
+import contextlib
 import re
 from pathlib import Path
 
 from tasksmith.models import InformationPartitionReport
 
-_CALL_CHAIN_RE = re.compile(r"\b[A-Za-z_]\w*\s*(?:\(\))?\s*->\s*[A-Za-z_]\w*\s*(?:\(\))?\s*->\s*[A-Za-z_]\w*")
+_CALL_CHAIN_RE = re.compile(
+    r"\b[A-Za-z_]\w*\s*(?:\(\))?\s*->\s*[A-Za-z_]\w*\s*(?:\(\))?\s*->\s*[A-Za-z_]\w*"
+)
 _HINT_RE = re.compile(r"(?im)(?:^\s*#\s*(?:BUG|FIXME|SOLUTION)\b|\bHINT\s*:|\bTODO\s*:\s*fix\b)")
 _CLI_FLAG_RE = re.compile(r"^--[a-z0-9][a-z0-9-]{2,}$")
 _OUTPUT_PATH_RE = re.compile(r"^/(?:workspace|app|results|var|etc|opt)/[A-Za-z0-9_./-]+$")
@@ -51,17 +54,19 @@ def _collect_workspace_inventory(workspace_dir: Path) -> tuple[list[str], str]:
     rel_paths: list[str] = []
     chunks: list[str] = []
     for p in sorted(workspace_dir.rglob("*")):
-        if not p.is_file() or "__pycache__" in p.parts or p.suffix in {".pyc", ".png", ".jpg", ".pdf", ".xlsx", ".docx", ".whl", ".gz"}:
+        if (
+            not p.is_file()
+            or "__pycache__" in p.parts
+            or p.suffix in {".pyc", ".png", ".jpg", ".pdf", ".xlsx", ".docx", ".whl", ".gz"}
+        ):
             if p.is_file() and "__pycache__" not in p.parts:
                 rel_paths.append(p.relative_to(workspace_dir).as_posix())
             continue
         rel = p.relative_to(workspace_dir).as_posix()
         rel_paths.append(rel)
         if p.stat().st_size <= 256_000:
-            try:
+            with contextlib.suppress(OSError):
                 chunks.append(p.read_text(encoding="utf-8", errors="ignore"))
-            except OSError:
-                pass
     return rel_paths, "\n".join(rel_paths) + "\n" + "\n".join(chunks)
 
 
@@ -78,9 +83,7 @@ def _extract_contract_literals_from_pytest(py_source: str) -> set[str]:
             val = node.value.strip()
             if val in _IGNORED_TEST_LITERALS:
                 continue
-            if _CLI_FLAG_RE.match(val):
-                candidates.add(val)
-            elif _OUTPUT_PATH_RE.match(val) and "." in Path(val).name:
+            if _CLI_FLAG_RE.match(val) or (_OUTPUT_PATH_RE.match(val) and "." in Path(val).name):
                 candidates.add(val)
     return candidates
 
@@ -98,9 +101,13 @@ def audit_information_partition(
     wc = count_words(instruction)
     issues: list[str] = []
     if wc < min_words:
-        issues.append(f"instruction.md too short ({wc} words < {min_words}); provide clear handoff context")
+        issues.append(
+            f"instruction.md too short ({wc} words < {min_words}); provide clear handoff context"
+        )
     if wc > max_words:
-        issues.append(f"instruction.md too verbose ({wc} words > {max_words}); relocate raw logs/schemas into /workspace/")
+        issues.append(
+            f"instruction.md too verbose ({wc} words > {max_words}); relocate raw logs/schemas into /workspace/"
+        )
 
     ws_files, ws_corpus = _collect_workspace_inventory(workspace_dir)
 
@@ -115,9 +122,12 @@ def audit_information_partition(
                 continue
             # Internal package implementation file (has directory nesting like `pkg/mod.py` or `source/pkg/mod.py`)
             cleaned = rel.removeprefix("source/")
-            if "/" in cleaned and not cleaned.endswith(("__main__.py", "cli.py", "apps.py")):
-                if cleaned in instruction:
-                    leaked_paths.append(cleaned)
+            if (
+                "/" in cleaned
+                and not cleaned.endswith(("__main__.py", "cli.py", "apps.py"))
+                and cleaned in instruction
+            ):
+                leaked_paths.append(cleaned)
 
     if leaked_paths:
         issues.append(
@@ -138,11 +148,15 @@ def audit_information_partition(
         observable_low = observable_universe.lower()
         test_py = tests_dir / "test_outputs.py"
         if test_py.is_file():
-            lits = _extract_contract_literals_from_pytest(test_py.read_text(encoding="utf-8", errors="ignore"))
+            lits = _extract_contract_literals_from_pytest(
+                test_py.read_text(encoding="utf-8", errors="ignore")
+            )
             for lit in sorted(lits):
                 # Check full literal or its basename (e.g. `report.json` for `/workspace/report.json`)
                 bname = Path(lit).name.lower()
-                if lit.lower() not in observable_low and (not lit.startswith("/") or bname not in observable_low):
+                if lit.lower() not in observable_low and (
+                    not lit.startswith("/") or bname not in observable_low
+                ):
                     undocumented.append(lit)
         if undocumented:
             issues.append(

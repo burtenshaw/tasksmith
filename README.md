@@ -28,8 +28,9 @@ When training coding and terminal RL agents with group-relative objectives (such
 ## Installation
 
 ```bash
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -e ".[dev,sandbox]"
+pip install tasksmith
+# From a checkout, with the optional HF sandbox backend:
+uv sync --group dev --extra sandbox
 ```
 
 ## Quickstart
@@ -82,12 +83,14 @@ the model will use.
 from tasksmith.context_budget import fit_tool_observations
 from tasksmith.vllm_context import render_vllm_prompt
 
+
 # engine_client is an async HTTP client with its base URL set to the engine root.
 async def count_served_prompt_tokens(candidate):
     rendered = await render_vllm_prompt(
         engine_client.post, candidate, context_window=context_window
     )
     return rendered.count
+
 
 view = await fit_tool_observations(
     request,
@@ -113,6 +116,32 @@ the [tested vLLM revision](https://github.com/vllm-project/vllm/blob/b976fff86af
 
 See [`skills/tasksmith/SKILL.md`](skills/tasksmith/SKILL.md) for procedural agent instructions.
 
+## Development
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
+
+```bash
+uv sync --group dev        # install the package + dev tools
+uv run pytest -q           # tests
+uv run ruff check .        # lint
+uv run ruff format .       # format
+uv build                   # build sdist + wheel into dist/
+```
+
+## Releasing
+
+Releases publish to PyPI from GitHub Actions (`.github/workflows/release.yml`):
+
+1. Bump `version` in `pyproject.toml`, run `uv lock`, and merge to `main`.
+2. Tag and publish a GitHub Release whose tag is `v<version>`:
+
+   ```bash
+   git tag v0.1.0 && git push origin v0.1.0
+   gh release create v0.1.0 --generate-notes
+   ```
+
+The workflow tests the tag, checks it matches the package version, builds, publishes to PyPI and attaches the files to the Release.
+
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)

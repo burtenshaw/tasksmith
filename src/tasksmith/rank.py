@@ -15,10 +15,38 @@ import numpy as np
 from tasksmith.models import RankedCandidate, SiblingCandidate, StructuralFeatures
 
 _CLI_TOOL_CANDIDATES = {
-    "awk", "bc", "cmake", "curl", "diff", "find", "flock", "g++", "gcc", "git",
-    "grep", "gzip", "ip", "iverilog", "jq", "make", "node", "openssl", "patch",
-    "pytest", "python", "python3", "rg", "sed", "soffice", "sort", "sqlite3",
-    "tar", "tmux", "uniq", "vvp", "xargs",
+    "awk",
+    "bc",
+    "cmake",
+    "curl",
+    "diff",
+    "find",
+    "flock",
+    "g++",
+    "gcc",
+    "git",
+    "grep",
+    "gzip",
+    "ip",
+    "iverilog",
+    "jq",
+    "make",
+    "node",
+    "openssl",
+    "patch",
+    "pytest",
+    "python",
+    "python3",
+    "rg",
+    "sed",
+    "soffice",
+    "sort",
+    "sqlite3",
+    "tar",
+    "tmux",
+    "uniq",
+    "vvp",
+    "xargs",
 }
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 
@@ -44,7 +72,11 @@ def _count_pytest_assertions(py_text: str) -> int:
             count += 1
         elif isinstance(node, ast.Call):
             fn = node.func
-            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            name = (
+                fn.id
+                if isinstance(fn, ast.Name)
+                else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            )
             if name in {"raises", "approx", "assertEqual", "assertTrue", "assertAlmostEqual"}:
                 count += 1
     return max(count, 1)
@@ -53,14 +85,28 @@ def _count_pytest_assertions(py_text: str) -> int:
 def extract_structural_features(bundle_dir: Path) -> StructuralFeatures:
     """Compute structural complexity features directly from a Harbor bundle on disk."""
     ws_dir = _workspace_dir(bundle_dir)
-    ws_files = [
-        p for p in ws_dir.rglob("*")
-        if p.is_file() and "__pycache__" not in p.parts and p.name != "Dockerfile" and p.suffix != ".pyc"
-    ] if ws_dir.is_dir() else []
+    ws_files = (
+        [
+            p
+            for p in ws_dir.rglob("*")
+            if p.is_file()
+            and "__pycache__" not in p.parts
+            and p.name != "Dockerfile"
+            and p.suffix != ".pyc"
+        ]
+        if ws_dir.is_dir()
+        else []
+    )
 
     sol_dir = bundle_dir / "solution"
-    solve_sh = (sol_dir / "solve.sh").read_text(encoding="utf-8", errors="ignore") if (sol_dir / "solve.sh").is_file() else ""
-    cli_tools = {tok for tok in re.findall(r"\b[a-z0-9_+-]+\b", solve_sh) if tok in _CLI_TOOL_CANDIDATES}
+    solve_sh = (
+        (sol_dir / "solve.sh").read_text(encoding="utf-8", errors="ignore")
+        if (sol_dir / "solve.sh").is_file()
+        else ""
+    )
+    cli_tools = {
+        tok for tok in re.findall(r"\b[a-z0-9_+-]+\b", solve_sh) if tok in _CLI_TOOL_CANDIDATES
+    }
 
     # Estimate oracle diff lines & files touched (reference files vs starter workspace, plus solve.sh body)
     diff_lines = 0
@@ -71,28 +117,48 @@ def extract_structural_features(bundle_dir: Path) -> StructuralFeatures:
             rel = ref_file.relative_to(ref_root)
             files_touched += 1
             starter_file = ws_dir / rel
-            a_lines = starter_file.read_text(encoding="utf-8", errors="ignore").splitlines() if starter_file.is_file() else []
+            a_lines = (
+                starter_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if starter_file.is_file()
+                else []
+            )
             b_lines = ref_file.read_text(encoding="utf-8", errors="ignore").splitlines()
             diff = list(difflib.unified_diff(a_lines, b_lines, n=0))
-            diff_lines += sum(1 for ln in diff if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")))
+            diff_lines += sum(
+                1 for ln in diff if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))
+            )
     else:
-        sol_files = [p for p in sol_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts] if sol_dir.is_dir() else []
+        sol_files = (
+            [p for p in sol_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+            if sol_dir.is_dir()
+            else []
+        )
         files_touched = max(1, len(sol_files))
         for sf in sol_files:
             if sf.stat().st_size <= 256_000:
-                diff_lines += len([ln for ln in sf.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip() and not ln.strip().startswith("#")])
+                diff_lines += len(
+                    [
+                        ln
+                        for ln in sf.read_text(encoding="utf-8", errors="ignore").splitlines()
+                        if ln.strip() and not ln.strip().startswith("#")
+                    ]
+                )
 
     # Count verifier assertions across pytest, expected.json checks, or contract.json expected_passes
     assertions = 0
     tests_dir = bundle_dir / "tests"
     if (tests_dir / "test_outputs.py").is_file():
-        assertions += _count_pytest_assertions((tests_dir / "test_outputs.py").read_text(encoding="utf-8", errors="ignore"))
+        assertions += _count_pytest_assertions(
+            (tests_dir / "test_outputs.py").read_text(encoding="utf-8", errors="ignore")
+        )
     if (tests_dir / "expected.json").is_file():
         import json
+
         exp = json.loads((tests_dir / "expected.json").read_text(encoding="utf-8"))
         assertions += len(exp.get("checks") or [])
     if (tests_dir / "contract.json").is_file():
         import json
+
         con = json.loads((tests_dir / "contract.json").read_text(encoding="utf-8"))
         assertions += len(con.get("expected_passes") or [])
 

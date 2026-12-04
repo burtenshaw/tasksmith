@@ -14,7 +14,9 @@ from typing import Any
 from tasksmith.models import HoldoutScreenResult, SeedEnvelope, TrackKind
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
-_PINNED_FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", re.IGNORECASE | re.MULTILINE)
+_PINNED_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", re.IGNORECASE | re.MULTILINE
+)
 
 
 def normalize_identifier(value: str) -> str:
@@ -58,7 +60,9 @@ def normalize_repo_slug(repo_or_url: str) -> str:
 
 def normalize_pr_url(url: str) -> str:
     text = (url or "").strip().rstrip("/")
-    m = re.match(r"^https?://(?:www\.)?github\.com/([^/]+/[^/]+/pull/\d+)", text, flags=re.IGNORECASE)
+    m = re.match(
+        r"^https?://(?:www\.)?github\.com/([^/]+/[^/]+/pull/\d+)", text, flags=re.IGNORECASE
+    )
     if m:
         return f"https://github.com/{m.group(1).lower()}"
     return text.lower()
@@ -109,7 +113,8 @@ def seed_from_harbor_bundle(
     apex = meta.get("apex_gap") or {}
 
     has_merged_head = (bundle_dir / "tests" / "source").is_dir() and (
-        (bundle_dir / "solution" / "reference").is_dir() or (bundle_dir / "tests" / "contract.json").is_file()
+        (bundle_dir / "solution" / "reference").is_dir()
+        or (bundle_dir / "tests" / "contract.json").is_file()
     )
     inferred_track: TrackKind = track_hint or ("track1" if (has_merged_head or r2e) else "track2")
 
@@ -119,10 +124,7 @@ def seed_from_harbor_bundle(
         source_repo = normalize_repo_slug(source_pr_url)
     source_dataset = str(apex.get("source") or meta.get("source_dataset") or "")
     license_spdx = str(
-        meta.get("license")
-        or apex.get("source_license")
-        or r2e.get("license")
-        or "Apache-2.0"
+        meta.get("license") or apex.get("source_license") or r2e.get("license") or "Apache-2.0"
     )
     family_key = str(
         apex.get("template_family")
@@ -281,7 +283,9 @@ class HoldoutScreener:
                 if row.get("family_key"):
                     self.family_keys.add(str(row["family_key"]).strip().lower())
                 if row.get("instruction"):
-                    self.add_instruction(str(row.get("task_id") or "panel"), str(row["instruction"]))
+                    self.add_instruction(
+                        str(row.get("task_id") or "panel"), str(row["instruction"])
+                    )
 
         # 3. Benchmark profile format (swe-bench-verified, sec-bench-pro, apex-agents, original-benchmarks)
         for repo in data.get("holdout_repos") or []:
@@ -326,7 +330,11 @@ class HoldoutScreener:
     ) -> HoldoutScreenResult:
         violations: list[str] = []
 
-        for cand in (subject_id, qualified_name, qualified_name.rsplit("/", 1)[-1] if qualified_name else ""):
+        for cand in (
+            subject_id,
+            qualified_name,
+            qualified_name.rsplit("/", 1)[-1] if qualified_name else "",
+        ):
             if not cand:
                 continue
             low = cand.lower()
@@ -383,7 +391,9 @@ class HoldoutScreener:
                         denom = len(sh) + self.shingle_sizes.get(best_ref, 0) - ov
                         max_jacc = round(ov / denom, 4) if denom > 0 else 0.0
                         if ov >= 8 and max_jacc >= shingle_jaccard_limit:
-                            violations.append(f"holdout_instruction_near_dup:{best_ref}:jaccard={max_jacc}")
+                            violations.append(
+                                f"holdout_instruction_near_dup:{best_ref}:jaccard={max_jacc}"
+                            )
 
         deduped = list(dict.fromkeys(violations))
         return HoldoutScreenResult(
@@ -412,7 +422,11 @@ class HoldoutScreener:
         env = seed_from_harbor_bundle(bundle_dir)
         toml_data = tomllib.loads((bundle_dir / "task.toml").read_text(encoding="utf-8"))
         qname = str((toml_data.get("task") or {}).get("name") or "")
-        full_inst = (bundle_dir / "instruction.md").read_text(encoding="utf-8") if (bundle_dir / "instruction.md").is_file() else ""
+        full_inst = (
+            (bundle_dir / "instruction.md").read_text(encoding="utf-8")
+            if (bundle_dir / "instruction.md").is_file()
+            else ""
+        )
         return self.screen_fields(
             subject_id=bundle_dir.name,
             qualified_name=qname,

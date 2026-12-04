@@ -47,16 +47,25 @@ def test_counts_chat_render_and_preserves_original_inference_request():
 
 
 def test_reads_exact_native_count_from_an_oversized_prompt():
-    response = Response(400, {"error": {"message": (
-        "This model's maximum context length is 128 tokens. However, your prompt contains "
-        "143 input tokens, which exceeds this limit even without any output tokens."
-    )}})
+    response = Response(
+        400,
+        {
+            "error": {
+                "message": (
+                    "This model's maximum context length is 128 tokens. However, your prompt contains "
+                    "143 input tokens, which exceeds this limit even without any output tokens."
+                )
+            }
+        },
+    )
     result, _ = render({"messages": []}, [response])
     assert result.count == 143 and result.token_ids is None
 
 
 def test_full_window_requires_a_corroborating_render():
-    full = Response(400, {"error": {"message": "max_tokens must be at least 1, got 0.", "param": "max_tokens"}})
+    full = Response(
+        400, {"error": {"message": "max_tokens must be at least 1, got 0.", "param": "max_tokens"}}
+    )
     result, calls = render({"messages": []}, [full, Response(200, {"token_ids": list(range(127))})])
     assert result.count == 128 and result.token_ids is None
     assert calls[1][1]["truncate_prompt_tokens"] == 127
@@ -64,11 +73,14 @@ def test_full_window_requires_a_corroborating_render():
         render({"messages": []}, [full, Response(200, {"token_ids": [15]})])
 
 
-@pytest.mark.parametrize("reply", [
-    Response(200, {"token_ids": [True]}),
-    Response(400, {"error": {"message": "Invalid tool call"}}),
-    Response(503, {"error": {"message": "Unavailable"}}),
-])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        Response(200, {"token_ids": [True]}),
+        Response(400, {"error": {"message": "Invalid tool call"}}),
+        Response(503, {"error": {"message": "Unavailable"}}),
+    ],
+)
 def test_rejects_unmeasured_requests(reply):
     with pytest.raises(ValueError):
         render({"messages": []}, [reply])

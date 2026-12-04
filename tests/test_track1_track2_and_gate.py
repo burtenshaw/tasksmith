@@ -8,7 +8,11 @@ from typing import Any
 
 import pytest
 
-from tasksmith.gate import LocalSubprocessBackend, run_five_control_gate, scrub_git_and_normalize_mtimes
+from tasksmith.gate import (
+    LocalSubprocessBackend,
+    run_five_control_gate,
+    scrub_git_and_normalize_mtimes,
+)
 from tasksmith.operator_loader import load_operator_pack
 from tasksmith.track1 import discover_coupled_subgraph, evolve_track1_bundle
 from tasksmith.track2 import evolve_track2_bundle
@@ -21,17 +25,30 @@ class MockRouterLLMClient:
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
 
-    def complete(self, *, model: str, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
+    def complete(
+        self, *, model: str, messages: list[dict[str, str]], **kwargs: Any
+    ) -> dict[str, Any]:
         self.calls.append({"model": model, "messages": messages})
         if not self._responses:
             raise AssertionError("MockRouterLLMClient ran out of scripted responses")
         content = self._responses.pop(0)
         if kwargs.get("trajectory") is not None:
-            kwargs["trajectory"].log(kwargs.get("stage_label", "mock"), {"model": model, "response": content})
-        return {"model": model, "content": content, "finish_reason": "stop", "usage": {}, "elapsed_sec": 0.01}
+            kwargs["trajectory"].log(
+                kwargs.get("stage_label", "mock"), {"model": model, "response": content}
+            )
+        return {
+            "model": model,
+            "content": content,
+            "finish_reason": "stop",
+            "usage": {},
+            "elapsed_sec": 0.01,
+        }
 
-    def complete_file_blocks(self, *, model: str, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, str]:
+    def complete_file_blocks(
+        self, *, model: str, messages: list[dict[str, str]], **kwargs: Any
+    ) -> dict[str, str]:
         from tasksmith.llm import parse_file_blocks
+
         resp = self.complete(model=model, messages=messages, **kwargs)
         return parse_file_blocks(resp["content"])
 
@@ -92,7 +109,9 @@ def _build_synthetic_track1_parent(root: Path) -> Path:
     (def_src / "ledger.py").write_text(ledger_head, encoding="utf-8")
     # Plant a fake `.git` folder to verify scrubbing!
     (parent / "environment" / "source" / ".git").mkdir()
-    (parent / "environment" / "source" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (parent / "environment" / "source" / ".git" / "HEAD").write_text(
+        "ref: refs/heads/main\n", encoding="utf-8"
+    )
 
     (sol_ref / "rates.py").write_text(rates_head, encoding="utf-8")
     (parent / "solution" / "solve.sh").write_text(
@@ -100,12 +119,16 @@ def _build_synthetic_track1_parent(root: Path) -> Path:
         encoding="utf-8",
     )
     (parent / "environment" / "Dockerfile").write_text(
-        "FROM python:3.12-slim@sha256:" + ("b" * 64) + "\nWORKDIR /workspace\nCOPY source /workspace\n",
+        "FROM python:3.12-slim@sha256:"
+        + ("b" * 64)
+        + "\nWORKDIR /workspace\nCOPY source /workspace\n",
         encoding="utf-8",
     )
     (parent / "task.toml").write_text(
         'schema_version = "1.3"\n[task]\nname = "repo2rlenv/parent-calc-repo"\n'
-        '[environment]\ndocker_image = "python:3.12-slim@sha256:' + ("b" * 64) + '"\nworkdir = "/workspace"\n'
+        '[environment]\ndocker_image = "python:3.12-slim@sha256:'
+        + ("b" * 64)
+        + '"\nworkdir = "/workspace"\n'
         '[[artifacts]]\nsource = "/workspace/calclib"\n',
         encoding="utf-8",
     )
@@ -132,7 +155,9 @@ def _build_synthetic_track1_parent(root: Path) -> Path:
     return parent
 
 
-def test_track1_subgraph_ablation_preserves_untouched_human_code_and_passes_5_controls(tmp_path: Path) -> None:
+def test_track1_subgraph_ablation_preserves_untouched_human_code_and_passes_5_controls(
+    tmp_path: Path,
+) -> None:
     parent = _build_synthetic_track1_parent(tmp_path)
     def_ws = parent / "environment" / "source"
     head_ws = parent / "tests" / "source"
@@ -212,7 +237,9 @@ def test_track1_subgraph_ablation_preserves_untouched_human_code_and_passes_5_co
     ).read_bytes()
     # Verify `.git` was scrubbed and starter `ledger.py` was ablated!
     assert not list(child_dir.rglob(".git"))
-    assert "NotImplementedError" in (child_dir / "environment" / "calclib" / "ledger.py").read_text(encoding="utf-8")
+    assert "NotImplementedError" in (child_dir / "environment" / "calclib" / "ledger.py").read_text(
+        encoding="utf-8"
+    )
     # Verify blind reviewer NEVER saw `/solution/`!
     reviewer_prompt = mock_llm.calls[1]["messages"][1]["content"]
     assert "solution/reference" not in reviewer_prompt
@@ -260,17 +287,25 @@ def test_track2_solution_first_executes_sandbox_before_test_alignment(tmp_path: 
     (parent / "tests").mkdir()
     (parent / "task.toml").write_text(
         'schema_version = "1.3"\n[task]\nname = "demo/parent-t2-workflow"\n'
-        '[environment]\ndocker_image = "python:3.12-slim@sha256:' + ("c" * 64) + '"\nworkdir = "/workspace"\n'
+        '[environment]\ndocker_image = "python:3.12-slim@sha256:'
+        + ("c" * 64)
+        + '"\nworkdir = "/workspace"\n'
         '[[artifacts]]\nsource = "/workspace/outputs"\n',
         encoding="utf-8",
     )
-    (parent / "environment" / "inputs" / "orders.json").write_text('[{"id": "O1", "cents": 500}]\n', encoding="utf-8")
-    (parent / "instruction.md").write_text("Sum orders into `/workspace/outputs/total.json`.\n", encoding="utf-8")
+    (parent / "environment" / "inputs" / "orders.json").write_text(
+        '[{"id": "O1", "cents": 500}]\n', encoding="utf-8"
+    )
+    (parent / "instruction.md").write_text(
+        "Sum orders into `/workspace/outputs/total.json`.\n", encoding="utf-8"
+    )
     (parent / "solution" / "solve.sh").write_text(
         "#!/bin/bash\nmkdir -p /workspace/outputs\necho '{\"total\": 500}' > /workspace/outputs/total.json\n",
         encoding="utf-8",
     )
-    (parent / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+    (parent / "tests" / "test.sh").write_text(
+        "#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8"
+    )
 
     step1_blocks = (
         "<<<FILE: workspace/inputs/orders.json>>>\n"
@@ -322,7 +357,7 @@ def test_track2_solution_first_executes_sandbox_before_test_alignment(tmp_path: 
         "<<<END_FILE>>>\n"
         "<<<FILE: probes/known_wrong.sh>>>\n"
         "#!/bin/bash\nset -euo pipefail\nmkdir -p /workspace/outputs\n"
-        "echo '{\"net_cents\": 3200, \"reserve_cents\": 0, \"payout_cents\": 3200, \"quarantined_count\": 0}' > /workspace/outputs/reconciled.json\n"
+        'echo \'{"net_cents": 3200, "reserve_cents": 0, "payout_cents": 3200, "quarantined_count": 0}\' > /workspace/outputs/reconciled.json\n'
         "<<<END_FILE>>>\n"
         "<<<FILE: probes/valid_alternative.sh>>>\n"
         "#!/bin/bash\nset -euo pipefail\nmkdir -p /workspace/outputs\n"
@@ -361,7 +396,10 @@ def test_track2_solution_first_executes_sandbox_before_test_alignment(tmp_path: 
     independent = alt_probe.read_text()
     alt_probe.write_text("test -r /solution/solve.sh || exit 1\n" + independent)
     borrowed = backend.run_separate_verifier_trial(
-        child, control_name="valid_alt_probe", agent_script_path=alt_probe, expected_reward=1,
+        child,
+        control_name="valid_alt_probe",
+        agent_script_path=alt_probe,
+        expected_reward=1,
     )
     assert not borrowed.passed
     alt_probe.write_text(independent)

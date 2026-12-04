@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from tasksmith import __version__
 from tasksmith.calibrate import evaluate_k2_screen_efficiency, run_two_stage_calibration
 from tasksmith.gate import (
     HFSandboxBackend,
@@ -87,9 +88,13 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
     if args.ablation_count is not None and (
         args.track != "track1" or args.operator != "subgraph_ablation" or args.ablation_count < 1
     ):
-        raise SystemExit("--ablation-count requires Track 1 subgraph_ablation and a positive integer")
+        raise SystemExit(
+            "--ablation-count requires Track 1 subgraph_ablation and a positive integer"
+        )
     screener = HoldoutScreener.from_manifests(args.holdout) if args.holdout else None
-    inf_token = load_secret("HF_INFERENCE_TOKEN", env_file=args.env_file, fallback_keys=("HF_TOKEN",))
+    inf_token = load_secret(
+        "HF_INFERENCE_TOKEN", env_file=args.env_file, fallback_keys=("HF_TOKEN",)
+    )
     llm = RouterLLMClient(token=inf_token, endpoint_url=args.router_url)
     sbx = _make_sandbox_backend(args)
 
@@ -153,7 +158,9 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
     out_payload = {"gate_receipt": receipt.model_dump(), "evolution_metadata": meta}
     if args.receipt_out:
         Path(args.receipt_out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.receipt_out).write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+        Path(args.receipt_out).write_text(
+            json.dumps(out_payload, indent=2) + "\n", encoding="utf-8"
+        )
     print(json.dumps(out_payload, indent=2))
     return 0 if receipt.all_controls_passed else 1
 
@@ -168,7 +175,9 @@ def _cmd_gate(args: argparse.Namespace) -> int:
 
     llm: RouterLLMClient | None = None
     if not args.skip_parity_judge:
-        inf_token = load_secret("HF_INFERENCE_TOKEN", env_file=args.env_file, fallback_keys=("HF_TOKEN",))
+        inf_token = load_secret(
+            "HF_INFERENCE_TOKEN", env_file=args.env_file, fallback_keys=("HF_TOKEN",)
+        )
         llm = RouterLLMClient(token=inf_token, endpoint_url=args.router_url)
 
     traj = TrajectoryLogger(Path(args.trajectory)) if args.trajectory else None
@@ -198,7 +207,11 @@ def _cmd_rank(args: argparse.Namespace) -> int:
         for td in sorted(inp.glob("*/task.toml")):
             bdir = td.parent
             feats = extract_structural_features(bdir)
-            inst = (bdir / "instruction.md").read_text(encoding="utf-8") if (bdir / "instruction.md").is_file() else ""
+            inst = (
+                (bdir / "instruction.md").read_text(encoding="utf-8")
+                if (bdir / "instruction.md").is_file()
+                else ""
+            )
             candidates.append(
                 SiblingCandidate(
                     candidate_id=bdir.name,
@@ -299,24 +312,42 @@ def build_parser() -> argparse.ArgumentParser:
         prog="tasksmith",
         description="Seed intake, two-track complexity evolution, cross-family parity gate, and K=2->K=8 RL calibration.",
     )
-    sub = p.add_subparsers(dest="command", required=True)
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = p.add_subparsers(dest="command")
 
     # 1. seed
-    p_seed = sub.add_parser("seed", help="Ingest seeds/bundles into SeedEnvelope and run holdout screening")
+    p_seed = sub.add_parser(
+        "seed", help="Ingest seeds/bundles into SeedEnvelope and run holdout screening"
+    )
     p_seed.add_argument("input", help="Harbor bundle dir, dir of bundles, or JSON/JSONL seed spec")
-    p_seed.add_argument("--holdout", action="append", default=[], help="Holdout manifest JSON/JSONL path (repeatable)")
+    p_seed.add_argument(
+        "--holdout",
+        action="append",
+        default=[],
+        help="Holdout manifest JSON/JSONL path (repeatable)",
+    )
     p_seed.add_argument("--output", "-o", default=None, help="Output JSON path")
     p_seed.set_defaults(func=_cmd_seed)
 
     # 2. evolve / generate (shared implementation)
     for alias in ("evolve", "generate"):
-        p_ev = sub.add_parser(alias, help="Run Track 1 or Track 2 complexity evolution + 5-control parity gate")
+        p_ev = sub.add_parser(
+            alias, help="Run Track 1 or Track 2 complexity evolution + 5-control parity gate"
+        )
         p_ev.add_argument("--track", choices=("track1", "track2"), required=True)
-        p_ev.add_argument("--operator", required=True, help="Operator pack name (e.g. subgraph_ablation, solution_first)")
+        p_ev.add_argument(
+            "--operator",
+            required=True,
+            help="Operator pack name (e.g. subgraph_ablation, solution_first)",
+        )
         p_ev.add_argument("--parent", required=True, help="Parent Harbor bundle path")
         p_ev.add_argument("--output", "-o", required=True, help="Output child Harbor bundle path")
         p_ev.add_argument("--effort", choices=("low", "medium", "high"), default="high")
-        p_ev.add_argument("--ablation-count", type=int, help="Require exactly this many additional verifier-tested symbols")
+        p_ev.add_argument(
+            "--ablation-count",
+            type=int,
+            help="Require exactly this many additional verifier-tested symbols",
+        )
         p_ev.add_argument("--author-model", default=DEFAULT_AUTHOR_MODEL)
         p_ev.add_argument("--reviewer-model", default=DEFAULT_REVIEWER_MODEL)
         p_ev.add_argument("--reviewer-fallback", default=DEFAULT_REVIEWER_FALLBACK)
@@ -327,7 +358,9 @@ def build_parser() -> argparse.ArgumentParser:
         p_ev.add_argument("--sandbox-flavor", default="cpu-basic")
         p_ev.add_argument("--concurrency", type=int, default=3)
         p_ev.add_argument("--max-repairs", type=int, default=3)
-        p_ev.add_argument("--pinned-image", default=None, help="Override sha256-pinned image for Track 2")
+        p_ev.add_argument(
+            "--pinned-image", default=None, help="Override sha256-pinned image for Track 2"
+        )
         p_ev.add_argument("--holdout", action="append", default=[])
         p_ev.add_argument("--events-dir", default=None, help="Optional pipectl events directory")
         p_ev.add_argument("--campaign", default="tasksmith")
@@ -335,7 +368,9 @@ def build_parser() -> argparse.ArgumentParser:
         p_ev.set_defaults(func=_cmd_evolve)
 
     # 3. gate
-    p_gate = sub.add_parser("gate", help="Run 5-control separate-verifier sandbox gate + cross-family parity judge")
+    p_gate = sub.add_parser(
+        "gate", help="Run 5-control separate-verifier sandbox gate + cross-family parity judge"
+    )
     p_gate.add_argument("bundle", help="Harbor task bundle directory")
     p_gate.add_argument("--backend", choices=("hf-sandbox", "local"), default="hf-sandbox")
     p_gate.add_argument("--namespace", default=None)
@@ -354,7 +389,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.set_defaults(func=_cmd_gate)
 
     # 4. rank
-    p_rank = sub.add_parser("rank", help="Rank sibling candidates with Deita Complexity x Quality + cosine filter")
+    p_rank = sub.add_parser(
+        "rank", help="Rank sibling candidates with Deita Complexity x Quality + cosine filter"
+    )
     p_rank.add_argument("input", help="Directory of Harbor bundles or JSONL of SiblingCandidate")
     p_rank.add_argument("--max-cosine-sim", type=float, default=0.85)
     p_rank.add_argument("--top-k", type=int, default=None)
@@ -362,9 +399,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rank.set_defaults(func=_cmd_rank)
 
     # 5. calibrate
-    p_cal = sub.add_parser("calibrate", help="Run sequential K=2 -> K=8 calibration over rollout attempts")
+    p_cal = sub.add_parser(
+        "calibrate", help="Run sequential K=2 -> K=8 calibration over rollout attempts"
+    )
     p_cal.add_argument("--attempts", required=True, help="JSONL file of RolloutAttempt records")
-    p_cal.add_argument("--solutions-output", help="Write an index of all observed correct solutions to JSONL")
+    p_cal.add_argument(
+        "--solutions-output", help="Write an index of all observed correct solutions to JSONL"
+    )
     p_cal.add_argument("--k-screen", type=int, default=2)
     p_cal.add_argument("--k-full", type=int, default=8)
     p_cal.add_argument("--promote-budget", type=int, default=None)
@@ -379,6 +420,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
     return int(args.func(args))
 
 

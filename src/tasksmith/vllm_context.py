@@ -46,11 +46,7 @@ async def render_vllm_prompt(
     body = response.json()
     if response.status_code == 200:
         ids = body.get("token_ids") if isinstance(body, dict) else None
-        if (
-            not isinstance(ids, list)
-            or not ids
-            or any(type(i) is not int or i < 0 for i in ids)
-        ):
+        if not isinstance(ids, list) or not ids or any(type(i) is not int or i < 0 for i in ids):
             raise ValueError("Invalid token IDs from vLLM chat renderer")
         return RenderedPrompt(len(ids), ids)
     error = body.get("error", body) if isinstance(body, dict) else {}

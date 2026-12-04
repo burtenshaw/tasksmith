@@ -41,13 +41,17 @@ def classify_rollout_outcome(
 
 def _checked_attempt(attempt: RolloutAttempt, task_id: str, slot: int) -> RolloutAttempt:
     if (attempt.task_id, attempt.slot) != (task_id, slot):
-        raise ValueError(f"Received {attempt.task_id!r} slot {attempt.slot}, expected {task_id!r} slot {slot}")
+        raise ValueError(
+            f"Received {attempt.task_id!r} slot {attempt.slot}, expected {task_id!r} slot {slot}"
+        )
     if attempt.error or attempt.reward is None or not math.isfinite(attempt.reward):
         return attempt.model_copy(update={"valid": False})
     return attempt
 
 
-def index_rollout_slots(task_id: str, attempts: Sequence[RolloutAttempt]) -> dict[int, RolloutAttempt]:
+def index_rollout_slots(
+    task_id: str, attempts: Sequence[RolloutAttempt]
+) -> dict[int, RolloutAttempt]:
     """Bind each receipt to its original task and slot. Ambiguous retries require reconciliation."""
     slots: dict[int, RolloutAttempt] = {}
     for attempt in attempts:
@@ -85,7 +89,9 @@ def run_two_stage_calibration(
     counts in parent_valid_counts when replaying a mixture of complete and partial parents.
     """
     if k_screen < 1 or k_full <= k_screen:
-        raise ValueError(f"Require 1 <= k_screen < k_full, got k_screen={k_screen}, k_full={k_full}")
+        raise ValueError(
+            f"Require 1 <= k_screen < k_full, got k_screen={k_screen}, k_full={k_full}"
+        )
 
     if len(set(task_ids)) != len(task_ids):
         raise ValueError("Duplicate calibration task IDs")
@@ -99,7 +105,9 @@ def run_two_stage_calibration(
     attempts_by_task: dict[str, list[RolloutAttempt]] = {tid: [] for tid in task_ids}
 
     if event_writer is not None:
-        event_writer.stage_started("rollouts", f"{stage_prefix}/k2_screen", total=len(task_ids) * k_screen)
+        event_writer.stage_started(
+            "rollouts", f"{stage_prefix}/k2_screen", total=len(task_ids) * k_screen
+        )
 
     # Stage 1: K=2 screening
     done_k2 = 0
@@ -109,10 +117,17 @@ def run_two_stage_calibration(
             attempts_by_task[tid].append(att)
             done_k2 += 1
         if event_writer is not None:
-            event_writer.stage_progress("rollouts", f"{stage_prefix}/k2_screen", done=done_k2, total=len(task_ids) * k_screen)
+            event_writer.stage_progress(
+                "rollouts",
+                f"{stage_prefix}/k2_screen",
+                done=done_k2,
+                total=len(task_ids) * k_screen,
+            )
 
     if event_writer is not None:
-        event_writer.stage_finished("rollouts", f"{stage_prefix}/k2_screen", done=done_k2, total=len(task_ids) * k_screen)
+        event_writer.stage_finished(
+            "rollouts", f"{stage_prefix}/k2_screen", done=done_k2, total=len(task_ids) * k_screen
+        )
 
     # Determine promotion set from K=2 (optionally ordered by Deita sibling ranker)
     eligible_for_k8: list[str] = []
@@ -160,10 +175,14 @@ def run_two_stage_calibration(
             attempts_by_task[tid].append(att)
             done_s2 += 1
         if event_writer is not None:
-            event_writer.stage_progress("rollouts", f"{stage_prefix}/k8_confirm", done=done_s2, total=total_s2)
+            event_writer.stage_progress(
+                "rollouts", f"{stage_prefix}/k8_confirm", done=done_s2, total=total_s2
+            )
 
     if event_writer is not None:
-        event_writer.stage_finished("rollouts", f"{stage_prefix}/k8_confirm", done=done_s2, total=total_s2)
+        event_writer.stage_finished(
+            "rollouts", f"{stage_prefix}/k8_confirm", done=done_s2, total=total_s2
+        )
 
     # Compile CalibrationTaskRecords & CalibrationSummary
     records: list[CalibrationTaskRecord] = []
@@ -176,7 +195,9 @@ def run_two_stage_calibration(
         pr = round(tot_s / tot_v, 4) if tot_v == k_full else None
 
         promoted = tid in promoted_set
-        outcome = classify_rollout_outcome(tot_s, tot_v, min_valid=k_full, max_mixed_passes=k_full - 1)
+        outcome = classify_rollout_outcome(
+            tot_s, tot_v, min_valid=k_full, max_mixed_passes=k_full - 1
+        )
         pid = parent_by_task.get(tid)
         p_rate = parent_pass_rates.get(pid) if pid else None
         if parent_valid_counts is not None and parent_valid_counts.get(pid) != k_full:
@@ -250,7 +271,9 @@ def evaluate_k2_screen_efficiency(
 ) -> dict[str, Any]:
     """Estimate the screen policy's draws and measure mixed-task recall on fully observed tasks."""
     if k_screen < 1 or k_full <= k_screen:
-        raise ValueError(f"Require 1 <= k_screen < k_full, got k_screen={k_screen}, k_full={k_full}")
+        raise ValueError(
+            f"Require 1 <= k_screen < k_full, got k_screen={k_screen}, k_full={k_full}"
+        )
     if promoted_tasks is not None and not promoted_tasks.issubset(full_k8_attempts):
         raise ValueError("Unknown task in promotion set")
 
@@ -296,7 +319,9 @@ def evaluate_k2_screen_efficiency(
         "policy_requested_rollouts": used_draws,
         "rollouts_used": used_draws,
         "naive_k8_rollouts": naive_draws,
-        "rollout_savings_fraction": round(1.0 - used_draws / naive_draws, 4) if naive_draws else 0.0,
+        "rollout_savings_fraction": round(1.0 - used_draws / naive_draws, 4)
+        if naive_draws
+        else 0.0,
         "false_drops_by_k8_passes": false_drops_by_pass_count,
     }
 

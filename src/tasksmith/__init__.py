@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+from importlib.metadata import version
 
 from tasksmith.models import (
     CalibrationSummary,
@@ -25,8 +25,9 @@ from tasksmith.models import (
 )
 from tasksmith.submissions import retain_submission
 
+__version__ = version("tasksmith")
+
 __all__ = [
-    "__version__",
     "CalibrationSummary",
     "CalibrationTaskRecord",
     "ContrastiveExample",
@@ -44,5 +45,6 @@ __all__ = [
     "SolutionArtifact",
     "StructuralFeatures",
     "TrackKind",
+    "__version__",
     "retain_submission",
 ]

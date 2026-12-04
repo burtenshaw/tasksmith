@@ -47,7 +47,7 @@ def _standardized_offline_pytest_sh() -> str:
         "export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1\n\n"
         'PYTEST_BIN="/opt/verifier_venv/bin/pytest"\n'
         'if [ ! -x "$PYTEST_BIN" ]; then\n'
-        '  if command -v pytest >/dev/null 2>&1; then\n'
+        "  if command -v pytest >/dev/null 2>&1; then\n"
         '    PYTEST_BIN="$(command -v pytest)"\n'
         "  else\n"
         '    PYTEST_BIN=""\n'
@@ -79,11 +79,15 @@ def _prepare_track2_child_base(
     """Copy a Track 2 Harbor bundle into `child_dir` in clean separate-verifier `hf-sandbox` format."""
     if child_dir.exists():
         shutil.rmtree(child_dir)
-    shutil.copytree(parent_dir, child_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+    shutil.copytree(
+        parent_dir, child_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git")
+    )
 
     pinned = pinned_image_override or resolve_pinned_image(parent_dir)
     if not pinned:
-        raise ValueError(f"Track 2 parent {parent_dir} must specify or receive a sha256-pinned container image")
+        raise ValueError(
+            f"Track 2 parent {parent_dir} must specify or receive a sha256-pinned container image"
+        )
 
     # Flatten `environment/workspace/*` -> `environment/*` and remove `environment/Dockerfile`
     # so Harbor uploads `environment/` directly into `/workspace` on `hf-sandbox`!
@@ -107,7 +111,11 @@ def _prepare_track2_child_base(
     # Standardize task.toml for Harbor separate-verifier execution on HF Sandbox:
     # always transfer `/workspace` (excluding bytecode/caches) so both `/workspace/outputs/`
     # deliverables and `/workspace/inputs/` non-mutation invariants are faithfully verified!
-    old_toml = tomllib.loads((child_dir / "task.toml").read_text(encoding="utf-8")) if (child_dir / "task.toml").is_file() else {}
+    old_toml = (
+        tomllib.loads((child_dir / "task.toml").read_text(encoding="utf-8"))
+        if (child_dir / "task.toml").is_file()
+        else {}
+    )
     meta = old_toml.get("metadata") or {}
     art_lines = [
         "[[artifacts]]",
@@ -117,7 +125,9 @@ def _prepare_track2_child_base(
     ]
 
     cat = str(meta.get("category") or "terminal-workflow")
-    lic = str(meta.get("license") or (meta.get("apex_gap") or {}).get("source_license") or "Apache-2.0")
+    lic = str(
+        meta.get("license") or (meta.get("apex_gap") or {}).get("source_license") or "Apache-2.0"
+    )
     new_toml = (
         'schema_version = "1.3"\n\n'
         "[task]\n"
@@ -143,8 +153,7 @@ def _prepare_track2_child_base(
         "[verifier.environment]\n"
         'network_mode = "public"\n'
         "cpus = 2\n"
-        "memory_mb = 4096\n\n"
-        + "\n".join(art_lines)
+        "memory_mb = 4096\n\n" + "\n".join(art_lines)
     )
     (child_dir / "task.toml").write_text(new_toml, encoding="utf-8")
 
@@ -168,7 +177,9 @@ def _snapshot_parent_context(parent_dir: Path, max_total_chars: int = 42_000) ->
             chunks.append(f"### {rel} (binary, {p.stat().st_size} bytes)")
             continue
         if p.suffix in {".xlsx", ".pdf", ".docx"}:
-            chunks.append(f"### {rel} (office binary fixture, {p.stat().st_size} bytes — preserved in /workspace/)")
+            chunks.append(
+                f"### {rel} (office binary fixture, {p.stat().st_size} bytes — preserved in /workspace/)"
+            )
             continue
         if p.stat().st_size > 32_000:
             txt = p.read_text(encoding="utf-8", errors="ignore")[:6000] + "\n...[truncated]..."
@@ -200,7 +211,10 @@ def observe_solution_in_sandbox(
                 )
                 sandbox_backend._stage_workspace(sbx, bundle_dir, toml_data)
                 from tasksmith.gate import _pack_tar_gz
-                sandbox_backend._upload_b64_tar(sbx, _pack_tar_gz(bundle_dir / "solution"), "/solution")
+
+                sandbox_backend._upload_b64_tar(
+                    sbx, _pack_tar_gz(bundle_dir / "solution"), "/solution"
+                )
                 sbx.run("chmod +x /solution/solve.sh", shell=True, check=False, timeout=15.0)
 
                 snap_script = (
@@ -217,23 +231,49 @@ def observe_solution_in_sandbox(
                 )
                 sandbox_backend._write_remote_file(sbx, "/tmp/_obs.py", snap_script, mode="644")
                 s0 = sbx.run("python3 /tmp/_obs.py", shell=True, check=False, timeout=30.0)
-                state0 = json.loads(s0.stdout.strip().splitlines()[-1]) if (s0.exit_code == 0 and (s0.stdout or "").strip()) else {}
+                state0 = (
+                    json.loads(s0.stdout.strip().splitlines()[-1])
+                    if (s0.exit_code == 0 and (s0.stdout or "").strip())
+                    else {}
+                )
 
-                run1 = sbx.run("bash /solution/solve.sh", shell=True, cwd="/workspace", check=False, timeout=180.0)
+                run1 = sbx.run(
+                    "bash /solution/solve.sh",
+                    shell=True,
+                    cwd="/workspace",
+                    check=False,
+                    timeout=180.0,
+                )
                 s1 = sbx.run("python3 /tmp/_obs.py", shell=True, check=False, timeout=30.0)
-                state1 = json.loads(s1.stdout.strip().splitlines()[-1]) if (s1.exit_code == 0 and (s1.stdout or "").strip()) else {}
+                state1 = (
+                    json.loads(s1.stdout.strip().splitlines()[-1])
+                    if (s1.exit_code == 0 and (s1.stdout or "").strip())
+                    else {}
+                )
 
                 # Run 2: Idempotency verification!
-                run2 = sbx.run("bash /solution/solve.sh", shell=True, cwd="/workspace", check=False, timeout=180.0)
+                run2 = sbx.run(
+                    "bash /solution/solve.sh",
+                    shell=True,
+                    cwd="/workspace",
+                    check=False,
+                    timeout=180.0,
+                )
                 s2 = sbx.run("python3 /tmp/_obs.py", shell=True, check=False, timeout=30.0)
-                state2 = json.loads(s2.stdout.strip().splitlines()[-1]) if (s2.exit_code == 0 and (s2.stdout or "").strip()) else {}
+                state2 = (
+                    json.loads(s2.stdout.strip().splitlines()[-1])
+                    if (s2.exit_code == 0 and (s2.stdout or "").strip())
+                    else {}
+                )
 
                 drifted = sorted(
-                    k for k in set(state1) | set(state2)
+                    k
+                    for k in set(state1) | set(state2)
                     if state1.get(k, {}).get("sha256") != state2.get(k, {}).get("sha256")
                 )
                 changed_or_created = {
-                    k: v for k, v in sorted(state1.items())
+                    k: v
+                    for k, v in sorted(state1.items())
                     if state0.get(k, {}).get("sha256") != v.get("sha256")
                 }
                 return {
@@ -241,10 +281,13 @@ def observe_solution_in_sandbox(
                     "run1_stdout": (run1.stdout or "")[-1500:],
                     "run1_stderr": (run1.stderr or "")[-1500:],
                     "run2_rc": run2.exit_code,
-                    "idempotent": (run1.exit_code == 0 and run2.exit_code == 0 and len(drifted) == 0),
+                    "idempotent": (
+                        run1.exit_code == 0 and run2.exit_code == 0 and len(drifted) == 0
+                    ),
                     "non_idempotent_files": drifted,
                     "created_or_modified_files": changed_or_created,
-                    "unchanged_starter_file_count": len(state0) - len(set(state0) & set(changed_or_created)),
+                    "unchanged_starter_file_count": len(state0)
+                    - len(set(state0) & set(changed_or_created)),
                 }
             finally:
                 sandbox_backend._delete_sandbox_safely(sbx)
@@ -263,6 +306,7 @@ def observe_solution_in_sandbox(
 
         def _snap() -> dict[str, Any]:
             import hashlib
+
             res: dict[str, Any] = {}
             for p in sorted(ws_tmp.rglob("*")):
                 if p.is_file() and "__pycache__" not in p.parts:
@@ -275,12 +319,32 @@ def observe_solution_in_sandbox(
             return res
 
         st0 = _snap()
-        r1 = subprocess.run(["bash", str(run_sh)], check=False, cwd=str(ws_tmp), capture_output=True, text=True, timeout=60)
+        r1 = subprocess.run(
+            ["bash", str(run_sh)],
+            check=False,
+            cwd=str(ws_tmp),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
         st1 = _snap()
-        r2 = subprocess.run(["bash", str(run_sh)], check=False, cwd=str(ws_tmp), capture_output=True, text=True, timeout=60)
+        r2 = subprocess.run(
+            ["bash", str(run_sh)],
+            check=False,
+            cwd=str(ws_tmp),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
         st2 = _snap()
-        drifted = sorted(k for k in set(st1) | set(st2) if st1.get(k, {}).get("sha256") != st2.get(k, {}).get("sha256"))
-        changed_or_created = {k: v for k, v in sorted(st1.items()) if st0.get(k, {}).get("sha256") != v.get("sha256")}
+        drifted = sorted(
+            k
+            for k in set(st1) | set(st2)
+            if st1.get(k, {}).get("sha256") != st2.get(k, {}).get("sha256")
+        )
+        changed_or_created = {
+            k: v for k, v in sorted(st1.items()) if st0.get(k, {}).get("sha256") != v.get("sha256")
+        }
         return {
             "run1_rc": r1.returncode,
             "run1_stdout": r1.stdout[-1500:],
@@ -335,7 +399,9 @@ def evolve_track2_bundle(
     """Run Track 2 complexity evolution (`seta_increase_difficulty` or `solution_first_dag_constraint`) + 5-control gate."""
     parent_dir = parent_dir.resolve()
     child_task_id = child_dir.name
-    traj = TrajectoryLogger(trajectory_path or (child_dir.parent / "trajectories" / f"{child_task_id}.jsonl"))
+    traj = TrajectoryLogger(
+        trajectory_path or (child_dir.parent / "trajectories" / f"{child_task_id}.jsonl")
+    )
 
     ws_dir = _prepare_track2_child_base(
         parent_dir,
@@ -347,7 +413,11 @@ def evolve_track2_bundle(
 
     # Read [[artifacts]] from child task.toml so prompts know exact deliverable path(s) transferred to separate verifier!
     child_toml = tomllib.loads((child_dir / "task.toml").read_text(encoding="utf-8"))
-    artifact_paths = [a["source"] for a in (child_toml.get("artifacts") or []) if isinstance(a, dict) and a.get("source")]
+    artifact_paths = [
+        a["source"]
+        for a in (child_toml.get("artifacts") or [])
+        if isinstance(a, dict) and a.get("source")
+    ]
 
     observation: dict[str, Any] | None = None
 
@@ -520,7 +590,9 @@ def evolve_track2_bundle(
             "4. `probes/valid_alternative.sh`: `#!/bin/bash\\nset -euo pipefail` script computing the valid deliverables via an independent Python/shell implementation (NEVER invoking `/solution/`) that MUST PASS `tests/test_outputs.py` (reward 1)."
         )
         obs_json = json.dumps(observation, indent=2)[:28000]
-        cur_sol = (child_dir / "solution" / "solve.sh").read_text(encoding="utf-8", errors="ignore")[:8000]
+        cur_sol = (child_dir / "solution" / "solve.sh").read_text(
+            encoding="utf-8", errors="ignore"
+        )[:8000]
         step3_files = llm_client.complete_file_blocks(
             model=author_model,
             messages=[
@@ -568,13 +640,19 @@ def evolve_track2_bundle(
             if not p.is_file() or "__pycache__" in p.parts:
                 continue
             rel = p.relative_to(child_dir).as_posix()
-            if rel in {"task.toml", "tests/test.sh"} or p.suffix in {".xlsx", ".pdf", ".docx", ".pyc"} or p.stat().st_size > 28_000:
+            if (
+                rel in {"task.toml", "tests/test.sh"}
+                or p.suffix in {".xlsx", ".pdf", ".docx", ".pyc"}
+                or p.stat().st_size > 28_000
+            ):
                 continue
             if rel.startswith("environment/"):
                 rel_out = "workspace/" + rel.removeprefix("environment/")
             else:
                 rel_out = rel
-            snap_parts.append(f"<<<FILE: {rel_out}>>>\n{p.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>")
+            snap_parts.append(
+                f"<<<FILE: {rel_out}>>>\n{p.read_text(encoding='utf-8', errors='ignore').rstrip()}\n<<<END_FILE>>>"
+            )
 
         obs_block = (
             f"\n\nOBSERVED GROUND-TRUTH SANDBOX OUTPUTS FROM `solution/solve.sh`:\n```json\n{json.dumps(observation, indent=2)[:20000]}\n```"

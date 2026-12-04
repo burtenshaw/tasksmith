@@ -8,7 +8,9 @@ from tempfile import TemporaryDirectory
 from tasksmith.models import SolutionArtifact
 
 
-def retain_submission(source: Path, store: Path, *, expected_sha256: str | None = None) -> SolutionArtifact:
+def retain_submission(
+    source: Path, store: Path, *, expected_sha256: str | None = None
+) -> SolutionArtifact:
     """Copy the collected file before closing its trial and return its verified location."""
     store.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=store) as staging:

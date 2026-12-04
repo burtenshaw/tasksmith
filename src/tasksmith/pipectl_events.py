@@ -72,7 +72,9 @@ class PipectlEventWriter:
             fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
         return ev
 
-    def stage_started(self, phase: PipectlPhase, stage: str, *, total: int | None = None) -> PipectlEvent:
+    def stage_started(
+        self, phase: PipectlPhase, stage: str, *, total: int | None = None
+    ) -> PipectlEvent:
         return self.emit(
             phase=phase,
             stage=stage,
@@ -80,8 +82,12 @@ class PipectlEventWriter:
             counts={"done": 0, "total": total} if total is not None else None,
         )
 
-    def stage_progress(self, phase: PipectlPhase, stage: str, *, done: int, total: int) -> PipectlEvent:
-        return self.emit(phase=phase, stage=stage, kind="stage_progress", counts={"done": done, "total": total})
+    def stage_progress(
+        self, phase: PipectlPhase, stage: str, *, done: int, total: int
+    ) -> PipectlEvent:
+        return self.emit(
+            phase=phase, stage=stage, kind="stage_progress", counts={"done": done, "total": total}
+        )
 
     def stage_finished(
         self,
@@ -102,7 +108,9 @@ class PipectlEventWriter:
             refs=refs,
         )
 
-    def job_tracked(self, phase: PipectlPhase, stage: str, *, provider: str, job_id: str) -> PipectlEvent:
+    def job_tracked(
+        self, phase: PipectlPhase, stage: str, *, provider: str, job_id: str
+    ) -> PipectlEvent:
         return self.emit(
             phase=phase,
             stage=stage,

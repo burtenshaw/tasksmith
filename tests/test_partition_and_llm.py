@@ -109,5 +109,7 @@ def test_cross_family_guard_and_secret_redaction(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Unsafe relative path"):
         parse_file_blocks("<<<FILE: ../escape.txt>>>\noops\n<<<END_FILE>>>")
 
-    obj = extract_json_object('Here is the audit:\n```json\n{"verdict": "PASS", "fn_issues": []}\n```')
+    obj = extract_json_object(
+        'Here is the audit:\n```json\n{"verdict": "PASS", "fn_issues": []}\n```'
+    )
     assert obj["verdict"] == "PASS"

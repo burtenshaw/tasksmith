@@ -97,8 +97,12 @@ def test_harbor_bundle_ingest_and_holdout_screener(tmp_path: Path) -> None:
         "Compute the reconciled ledger balance from `/workspace/ledger.csv` and write `/workspace/out.json`.\n",
         encoding="utf-8",
     )
-    (bundle / "solution" / "solve.sh").write_text("#!/bin/sh\necho '{}' > /workspace/out.json\n", encoding="utf-8")
-    (bundle / "tests" / "test.sh").write_text("#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+    (bundle / "solution" / "solve.sh").write_text(
+        "#!/bin/sh\necho '{}' > /workspace/out.json\n", encoding="utf-8"
+    )
+    (bundle / "tests" / "test.sh").write_text(
+        "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8"
+    )
 
     env = seed_from_harbor_bundle(bundle, historical_solved=8, historical_attempts=8)
     assert env.kind == "harbor_bundle"
@@ -110,7 +114,9 @@ def test_harbor_bundle_ingest_and_holdout_screener(tmp_path: Path) -> None:
         json.dumps(
             {
                 "strict_holdout_datasets": ["org/eval-only-bench"],
-                "tb4_1_tasks": [{"name": "terminal-bench/secret-eval-slug", "short_name": "secret-eval-slug"}],
+                "tb4_1_tasks": [
+                    {"name": "terminal-bench/secret-eval-slug", "short_name": "secret-eval-slug"}
+                ],
                 "tb2_1_task_names": ["legacy-holdout-task"],
             }
         ),
