@@ -27,6 +27,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -751,6 +752,34 @@ def _parse_executed_and_failed_tests(
     return p_cnt + f_cnt, f_cnt, beh_ok
 
 
+def local_shell_environment(
+    directory: Path, python_executable: str | None
+) -> tuple[str, dict[str, str]]:
+    """Select a Bash shell and interpreter that share the local workspace."""
+    env = os.environ.copy()
+    if os.name == "nt" and python_executable is None:
+        python_executable = sys.executable
+    if python_executable:
+        env["PATH"] = f"{Path(python_executable).parent}{os.pathsep}{env.get('PATH', '')}"
+
+    bash = "bash"
+    if os.name == "nt":
+        # Git Bash understands native drive paths. Windows' WSL launcher uses a
+        # separate filesystem and interpreter, so it cannot run this backend.
+        git = shutil.which("git")
+        if git:
+            git_bash = Path(git).resolve().parents[1] / "bin/bash.exe"
+            if git_bash.is_file():
+                bash = str(git_bash)
+        if python_executable:
+            python = shlex.quote(Path(python_executable).resolve().as_posix())
+            startup = directory / "bash_env"
+            startup.write_text(f'python3() {{ {python} "$@"; }}\n', newline="\n")
+            env["BASH_ENV"] = startup.as_posix()
+
+    return bash, env
+
+
 class LocalSubprocessBackend:
     """Fast separate-directory local subprocess backend for synthetic/public unit testing."""
 
@@ -788,32 +817,13 @@ class LocalSubprocessBackend:
                     else:
                         shutil.copy2(item, dest)
 
+            bash, env = local_shell_environment(Path(agent_root_s), self.python_executable)
             env_base = {
-                **os.environ,
+                **env,
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONPATH": str(agent_ws),
                 "WORKSPACE": str(agent_ws),
             }
-            if self.python_executable:
-                env_base["PATH"] = (
-                    f"{Path(self.python_executable).parent}{os.pathsep}{env_base.get('PATH', '')}"
-                )
-
-            bash = "bash"
-            if os.name == "nt":
-                # Git Bash understands native drive paths. Windows' WSL launcher uses a
-                # separate filesystem and interpreter, so it cannot run this backend.
-                git = shutil.which("git")
-                if git:
-                    git_bash = Path(git).resolve().parents[1] / "bin/bash.exe"
-                    if git_bash.is_file():
-                        bash = str(git_bash)
-                if self.python_executable:
-                    python = shlex.quote(Path(self.python_executable).resolve().as_posix())
-                    startup = Path(agent_root_s) / "bash_env"
-                    startup.write_text(f'python3() {{ {python} "$@"; }}\n', newline="\n")
-                    env_base["BASH_ENV"] = startup.as_posix()
-
             if agent_script_path is not None and agent_script_path.is_file():
                 sol_copy = Path(agent_root_s) / "solution"
                 if control_name != "valid_alt_probe" and (bundle_dir / "solution").is_dir():

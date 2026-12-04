@@ -19,7 +19,9 @@ from typing import Any
 
 from tasksmith.gate import (
     HFSandboxBackend,
+    LocalSubprocessBackend,
     SandboxBackend,
+    local_shell_environment,
     resolve_bundle_workspace_dir,
     resolve_pinned_image,
     run_five_control_gate,
@@ -300,9 +302,17 @@ def observe_solution_in_sandbox(
         shutil.copytree(ws_src, ws_tmp)
         shutil.copytree(bundle_dir / "solution", sol_tmp)
         script = (sol_tmp / "solve.sh").read_text(encoding="utf-8")
-        patched = script.replace("/workspace", str(ws_tmp)).replace("/solution", str(sol_tmp))
+        patched = script.replace("/workspace", ws_tmp.as_posix()).replace(
+            "/solution", sol_tmp.as_posix()
+        )
         run_sh = Path(tmp) / "_solve.sh"
-        run_sh.write_text(patched, encoding="utf-8")
+        run_sh.write_text(patched, encoding="utf-8", newline="\n")
+        interpreter = (
+            sandbox_backend.python_executable
+            if isinstance(sandbox_backend, LocalSubprocessBackend)
+            else None
+        )
+        bash, env = local_shell_environment(Path(tmp), interpreter)
 
         def _snap() -> dict[str, Any]:
             import hashlib
@@ -320,7 +330,8 @@ def observe_solution_in_sandbox(
 
         st0 = _snap()
         r1 = subprocess.run(
-            ["bash", str(run_sh)],
+            [bash, run_sh.as_posix()],
+            env=env,
             check=False,
             cwd=str(ws_tmp),
             capture_output=True,
@@ -329,7 +340,8 @@ def observe_solution_in_sandbox(
         )
         st1 = _snap()
         r2 = subprocess.run(
-            ["bash", str(run_sh)],
+            [bash, run_sh.as_posix()],
+            env=env,
             check=False,
             cwd=str(ws_tmp),
             capture_output=True,
