@@ -514,12 +514,12 @@ def _blind_workspace_evidence(workspace: Path) -> tuple[list[str], list[str]]:
             or path.suffix == ".pyc"
         ):
             continue
-        rel = path.relative_to(workspace)
+        rel = path.relative_to(workspace).as_posix()
         size = path.stat().st_size
         manifest.append(f"{rel} ({size} bytes)")
         if path.suffix.lower() not in _WORKSPACE_TEXT_SUFFIXES:
             continue
-        is_context = rel.parts[0] == "context"
+        is_context = rel.startswith("context/")
         if not is_context and (len(previews) >= 16 or size > 16000):
             continue
         if not path.resolve().is_relative_to(workspace):
@@ -796,21 +796,36 @@ class LocalSubprocessBackend:
             }
             if self.python_executable:
                 env_base["PATH"] = (
-                    f"{Path(self.python_executable).parent}:{env_base.get('PATH', '')}"
+                    f"{Path(self.python_executable).parent}{os.pathsep}{env_base.get('PATH', '')}"
                 )
+
+            bash = "bash"
+            if os.name == "nt":
+                # Git Bash understands native drive paths. Windows' WSL launcher uses a
+                # separate filesystem and interpreter, so it cannot run this backend.
+                git = shutil.which("git")
+                if git:
+                    git_bash = Path(git).resolve().parents[1] / "bin/bash.exe"
+                    if git_bash.is_file():
+                        bash = str(git_bash)
+                if self.python_executable:
+                    python = shlex.quote(Path(self.python_executable).resolve().as_posix())
+                    startup = Path(agent_root_s) / "bash_env"
+                    startup.write_text(f'python3() {{ {python} "$@"; }}\n', newline="\n")
+                    env_base["BASH_ENV"] = startup.as_posix()
 
             if agent_script_path is not None and agent_script_path.is_file():
                 sol_copy = Path(agent_root_s) / "solution"
                 if control_name != "valid_alt_probe" and (bundle_dir / "solution").is_dir():
                     shutil.copytree(bundle_dir / "solution", sol_copy)
                 script_text = agent_script_path.read_text(encoding="utf-8")
-                rewritten = script_text.replace("/workspace", str(agent_ws)).replace(
-                    "/solution", str(sol_copy)
+                rewritten = script_text.replace("/workspace", agent_ws.as_posix()).replace(
+                    "/solution", sol_copy.as_posix()
                 )
                 local_script = Path(agent_root_s) / "_run_agent.sh"
-                local_script.write_text(rewritten, encoding="utf-8")
+                local_script.write_text(rewritten, encoding="utf-8", newline="\n")
                 proc_a = subprocess.run(
-                    ["bash", str(local_script)],
+                    [bash, local_script.as_posix()],
                     cwd=str(agent_ws),
                     env=env_base,
                     capture_output=True,
@@ -836,19 +851,19 @@ class LocalSubprocessBackend:
                 if tf.is_file() and tf.suffix in {".py", ".sh", ".json"}:
                     txt = tf.read_text(encoding="utf-8", errors="ignore")
                     patched = (
-                        txt.replace("/workspace", str(ver_ws))
-                        .replace("/tests", str(ver_tests))
-                        .replace("/logs/verifier", str(ver_logs))
+                        txt.replace("/workspace", ver_ws.as_posix())
+                        .replace("/tests", ver_tests.as_posix())
+                        .replace("/logs/verifier", ver_logs.as_posix())
                     )
-                    tf.write_text(patched, encoding="utf-8")
+                    tf.write_text(patched, encoding="utf-8", newline="\n")
 
             env_ver = {
                 **env_base,
-                "PYTHONPATH": f"{ver_ws}:{ver_tests}",
+                "PYTHONPATH": os.pathsep.join((str(ver_ws), str(ver_tests))),
                 "WORKSPACE": str(ver_ws),
             }
             proc_v = subprocess.run(
-                ["bash", str(ver_tests / "test.sh")],
+                [bash, (ver_tests / "test.sh").as_posix()],
                 cwd=str(ver_ws),
                 env=env_ver,
                 capture_output=True,
