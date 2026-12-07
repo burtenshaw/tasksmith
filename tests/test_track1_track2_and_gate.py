@@ -467,3 +467,56 @@ def test_vendored_pytest_fallback_grades_a_bundle_on_an_image_without_pytest(
 
     # The shipped `tests/test.sh` runs the same fallback against the in-container paths.
     assert _offline_pytest_fallback_snippet() in _standardized_offline_pytest_sh()
+
+
+def test_vendored_pytest_fallback_supports_tmp_path_and_module_fixtures(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    vendor_pytest_shim(bundle)
+    tests_dir = bundle / "tests"
+    marker = tmp_path / "teardown-ran"
+    junit = tmp_path / "junit.xml"
+    snippet = _offline_pytest_fallback_snippet(
+        tests_dir=tests_dir.as_posix(),
+        workspace_dir=tmp_path.as_posix(),
+        junit_path=junit.as_posix(),
+    )
+
+    def _run_suite(body: str) -> subprocess.CompletedProcess[str]:
+        (tests_dir / "test_outputs.py").write_text(body, encoding="utf-8")
+        # `-S` hides site-packages, so the vendored fallback is the only pytest available.
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-c", snippet], capture_output=True, text=True
+        )
+
+    suite = f"""import pytest
+from pathlib import Path
+
+
+@pytest.fixture
+def base():
+    return 40
+
+
+@pytest.fixture(scope="module")
+def answer(base, tmp_path):
+    (tmp_path / "scratch.txt").write_text("x")
+    yield base + 2
+    Path({marker.as_posix()!r}).write_text("done")
+
+
+def test_tmp_path_is_a_fresh_directory(tmp_path):
+    assert tmp_path.is_dir() and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("delta", [0, 1])
+def test_fixtures_chain_and_mix_with_parametrize(answer, delta):
+    assert answer + delta in (42, 43)
+"""
+    passing = _run_suite(suite)
+    assert passing.returncode == 0, passing.stdout + passing.stderr
+    assert "3 passed, 0 failed" in passing.stdout
+    assert marker.read_text(encoding="utf-8") == "done"
+
+    unsupported = _run_suite("def test_needs_capsys(capsys):\n    assert capsys\n")
+    assert unsupported.returncode == 1
+    assert "'capsys' is not supported by the stdlib pytest fallback" in unsupported.stdout

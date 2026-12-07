@@ -65,8 +65,11 @@ from tasksmith.seed import HoldoutScreener, seta_parent_stem
 VerifierMode = Literal["auto", "extend", "replace"]
 
 # Repair and escalation calls re-emit several whole files with reasoning enabled, and reasoning
-# tokens count against the output budget. At 16384 tokens a third of them were cut off.
-_REWRITE_MAX_TOKENS = 32768
+# tokens count against the output budget. About four in ten of these calls spend the whole budget
+# on reasoning whatever its size, and `complete_file_blocks` then retries with reasoning off. A
+# larger first budget mostly makes those runaway calls cost more: five in six of the calls that
+# do complete fit in 16384 tokens.
+_REWRITE_MAX_TOKENS = 16384
 
 _TEXT_SNAPSHOT_SUFFIXES = frozenset(
     {

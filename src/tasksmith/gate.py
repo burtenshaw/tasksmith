@@ -84,9 +84,13 @@ _IMPORT_OR_SYNTAX_ERR_RE = re.compile(
     r"(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError)"
 )
 
-_STDLIB_PYTEST_SHIM = '''"""Minimal stdlib pytest shim for offline sandbox containers lacking pytest."""
+_STDLIB_PYTEST_SHIM = '''"""Minimal stdlib pytest shim for offline sandbox containers lacking pytest.
+
+Supports `approx`, `raises`, `fail`, `mark.parametrize`, the built-in `tmp_path` fixture, and
+function-scoped `@pytest.fixture` functions defined in the test module, including `yield` fixtures.
+"""
 from __future__ import annotations
-import importlib.util, itertools, math, re, sys, time, traceback, xml.etree.ElementTree as ET
+import importlib.util, inspect, itertools, math, re, sys, tempfile, time, traceback, xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -132,6 +136,34 @@ class _Mark:
 
 mark = _Mark()
 
+def fixture(fn=None, **_options):
+    def dec(f):
+        f._ts_fixture = True
+        return f
+    return dec(fn) if callable(fn) else dec
+
+def _resolve(name, fixtures, finalizers):
+    if name == "tmp_path":
+        return Path(tempfile.mkdtemp(prefix="pytest-"))
+    if name not in fixtures:
+        raise TypeError(f"fixture {name!r} is not supported by the stdlib pytest fallback")
+    fn = fixtures[name]
+    value = fn(**{n: _resolve(n, fixtures, finalizers) for n in inspect.signature(fn).parameters})
+    if inspect.isgenerator(value):
+        gen = value
+        value = next(gen)
+        finalizers.append(gen)
+    return value
+
+def _call(obj, kw, fixtures):
+    finalizers = []
+    try:
+        needed = [n for n in inspect.signature(obj).parameters if n not in kw]
+        obj(**kw, **{n: _resolve(n, fixtures, finalizers) for n in needed})
+    finally:
+        for gen in reversed(finalizers):
+            next(gen, None)
+
 def _main(argv: list[str]) -> int:
     junit = None
     files = []
@@ -154,8 +186,9 @@ def _main(argv: list[str]) -> int:
         spec = importlib.util.spec_from_file_location(p.stem, str(p))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        fixtures = {n: o for n, o in vars(mod).items() if getattr(o, "_ts_fixture", False)}
         for name, obj in list(vars(mod).items()):
-            if name.startswith("test_") and callable(obj):
+            if name.startswith("test_") and callable(obj) and name not in fixtures:
                 specs = getattr(obj, "_ts_params", None)
                 cases = [({}, name)] if not specs else [
                     (
@@ -168,7 +201,7 @@ def _main(argv: list[str]) -> int:
                     tot += 1
                     tc = ET.SubElement(suite, "testcase", classname=p.stem, name=label)
                     try:
-                        obj(**kw)
+                        _call(obj, kw, fixtures)
                     except Exception as exc:
                         fails += 1
                         fl = ET.SubElement(tc, "failure", message=str(exc))
