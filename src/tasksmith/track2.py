@@ -172,6 +172,24 @@ def _detect_parent_verifier_helpers(tests_dir: Path) -> list[Path]:
     return helpers
 
 
+# An `allowlist` task is still offline. The one network it can need is its own loopback interface,
+# for a service it starts itself.
+LOOPBACK_ALLOWED_HOSTS = ("127.0.0.1",)
+
+
+def _network_policy_toml(network_mode: str) -> str:
+    """Render the network policy lines of one `task.toml` section.
+
+    Some sandbox providers deny loopback connections unless the allowlist names the loopback
+    address. The gate's own backend adds it, so a task that leaves it out passes the gate and
+    then cannot reach its own service under a harness that reads the policy from `task.toml`.
+    """
+    lines = f"network_mode = {json.dumps(network_mode)}\n"
+    if network_mode == "allowlist":
+        lines += f"allowed_hosts = {json.dumps(list(LOOPBACK_ALLOWED_HOSTS))}\n"
+    return lines
+
+
 def _prepare_track2_child_base(
     parent_dir: Path,
     child_dir: Path,
@@ -242,6 +260,7 @@ def _prepare_track2_child_base(
         meta.get("interaction_profile") or ("workbook_recalc" if is_wb else "terminal_workflow")
     )
 
+    net_lines = _network_policy_toml(network_mode)
     new_toml = (
         'schema_version = "1.3"\n\n'
         "[task]\n"
@@ -259,17 +278,17 @@ def _prepare_track2_child_base(
         'workdir = "/workspace"\n'
         "cpus = 2\n"
         "memory_mb = 4096\n"
-        f"network_mode = {json.dumps(network_mode)}\n\n"
+        f"{net_lines}\n"
         "[agent]\n"
         "timeout_sec = 1800\n"
-        f"network_mode = {json.dumps(network_mode)}\n\n"
+        f"{net_lines}\n"
         "[verifier]\n"
         "timeout_sec = 300\n"
-        f"network_mode = {json.dumps(network_mode)}\n"
+        f"{net_lines}"
         'environment_mode = "separate"\n\n'
         "[verifier.environment]\n"
         'workdir = "/workspace"\n'
-        f"network_mode = {json.dumps(network_mode)}\n"
+        f"{net_lines}"
         "cpus = 2\n"
         "memory_mb = 4096\n\n" + "\n".join(art_lines)
     )

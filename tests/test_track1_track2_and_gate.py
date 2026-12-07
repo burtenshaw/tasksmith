@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from tasksmith.track1 import discover_coupled_subgraph, evolve_track1_bundle
 from tasksmith.track2 import (
     _apply_track2_files,
     _offline_pytest_fallback_snippet,
+    _prepare_track2_child_base,
     _snapshot_child_for_repair,
     _standardized_offline_pytest_sh,
     evolve_track2_bundle,
@@ -553,8 +555,6 @@ def test_apply_track2_files_keeps_oracle_copies_out_of_the_starter_workspace(
 def test_sandbox_start_is_retried_when_the_sandbox_is_slow_to_become_ready(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import huggingface_hub
-
     from tasksmith.gate import SANDBOX_START_TIMEOUT_SEC, HFSandboxBackend
 
     calls: list[dict[str, Any]] = []
@@ -565,17 +565,44 @@ def test_sandbox_start_is_retried_when_the_sandbox_is_slow_to_become_ready(
             raise RuntimeError("Sandbox job 6b17 did not become ready within 120s.")
         return "sandbox"
 
-    monkeypatch.setattr(
-        huggingface_hub,
-        "Sandbox",
-        type("Sandbox", (), {"create": staticmethod(fake_create)}),
-        raising=False,
-    )
+    # The sandbox client is an optional dependency, so the test supplies its own module.
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.Sandbox = type("Sandbox", (), {"create": staticmethod(fake_create)})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
     monkeypatch.setattr("tasksmith.gate.time.sleep", lambda _s: None)
     backend = HFSandboxBackend(sandbox_token="unit-test-token", namespace="org")
 
-    assert (
-        backend._create_sandbox_with_retry("img@sha256:" + "a" * 64, "none", "label") == "sandbox"
-    )
+    image = "img@sha256:" + "a" * 64
+    assert backend._create_sandbox_with_retry(image, "none", "label") == "sandbox"
     assert len(calls) == 2
     assert calls[0]["start_timeout"] == SANDBOX_START_TIMEOUT_SEC
+
+
+def test_track2_child_declares_loopback_only_for_an_allowlist_task(tmp_path: Path) -> None:
+    import tomllib
+
+    parent = tmp_path / "parent"
+    (parent / "environment").mkdir(parents=True)
+    (parent / "tests").mkdir()
+    (parent / "task.toml").write_text(
+        '[environment]\ndocker_image = "python:3.12-slim@sha256:' + ("c" * 64) + '"\n',
+        encoding="utf-8",
+    )
+
+    _prepare_track2_child_base(
+        parent, tmp_path / "svc-child", "svc-child", network_mode="allowlist"
+    )
+    cfg = tomllib.loads((tmp_path / "svc-child" / "task.toml").read_text(encoding="utf-8"))
+    sections = (cfg["environment"], cfg["agent"], cfg["verifier"], cfg["verifier"]["environment"])
+    assert all(sec["network_mode"] == "allowlist" for sec in sections)
+    # A harness that reads the policy from task.toml must still let the task reach its own service.
+    assert all(sec["allowed_hosts"] == ["127.0.0.1"] for sec in sections)
+    assert cfg["verifier"]["environment_mode"] == "separate"
+
+    _prepare_track2_child_base(
+        parent, tmp_path / "cli-child", "cli-child", network_mode="no-network"
+    )
+    cfg = tomllib.loads((tmp_path / "cli-child" / "task.toml").read_text(encoding="utf-8"))
+    sections = (cfg["environment"], cfg["agent"], cfg["verifier"], cfg["verifier"]["environment"])
+    assert all(sec["network_mode"] == "no-network" for sec in sections)
+    assert not any("allowed_hosts" in sec for sec in sections)
