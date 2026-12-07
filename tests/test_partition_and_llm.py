@@ -218,8 +218,9 @@ def test_file_blocks_turn_reasoning_off_when_it_used_the_whole_budget() -> None:
     )
 
     assert sorted(files) == ["solution/solve.sh", "tests/test_outputs.py"]
-    # A larger budget would be spent on reasoning again, so the budget stays and reasoning goes.
-    assert [c["max_tokens"] for c in client.calls] == [32768, 32768]
+    # A larger budget alone would be spent on reasoning again, so reasoning goes. The budget
+    # still grows, because the content can be longer than the first budget.
+    assert [c["max_tokens"] for c in client.calls] == [32768, FILE_BLOCK_RETRY_TOKEN_CEILING]
     assert client.calls[0]["extra_body"] == {"reasoning_effort": "low", "seed": 7}
     assert client.calls[1]["extra_body"] == {"reasoning_effort": "none", "seed": 7}
     assert client.calls[1]["stage_label"] == "repair_len_retry"
@@ -244,10 +245,10 @@ def test_file_blocks_turn_reasoning_off_when_it_crowded_out_the_content() -> Non
         extra_body={"reasoning_effort": "low"},
     )
 
-    assert [c["max_tokens"] for c in client.calls] == [32768, 32768]
+    assert [c["max_tokens"] for c in client.calls] == [32768, FILE_BLOCK_RETRY_TOKEN_CEILING]
     assert client.calls[1]["extra_body"] == {"reasoning_effort": "none"}
 
-    # Little reasoning means the content itself was too long, so the budget doubles instead.
+    # Little reasoning means the content itself was too long, so reasoning stays as it was.
     long_content = {
         **_CUT_OFF,
         "usage": {
@@ -264,6 +265,22 @@ def test_file_blocks_turn_reasoning_off_when_it_crowded_out_the_content() -> Non
     )
     assert [c["max_tokens"] for c in client.calls] == [32768, FILE_BLOCK_RETRY_TOKEN_CEILING]
     assert client.calls[1]["extra_body"] == {"reasoning_effort": "low"}
+
+
+def test_file_blocks_leave_a_cut_off_to_the_caller_when_told_not_to_retry() -> None:
+    client = _ScriptedClient([_CUT_OFF, _COMPLETE])
+
+    with pytest.raises(TruncatedCompletionError, match="16384-token output limit"):
+        client.complete_file_blocks(
+            model="reviewer",
+            messages=_USER_TURN,
+            max_tokens=16384,
+            extra_body={"reasoning_effort": "low"},
+            retry_truncated=False,
+        )
+
+    # One call only. The caller hands the request to another model.
+    assert len(client.calls) == 1
 
 
 def test_file_blocks_raise_the_budget_when_reasoning_was_already_off() -> None:
@@ -306,3 +323,49 @@ def test_complete_reports_an_exhausted_budget_once_without_repeating_the_request
     logged = json.loads(traj_file.read_text(encoding="utf-8").splitlines()[-1])
     assert logged["stage"] == "repair"
     assert '"finish_reason": "length"' in json.dumps(logged)
+
+
+def test_blind_alternative_hands_a_cut_off_to_the_fallback_model(tmp_path: Path) -> None:
+    from tasksmith.gate import generate_blind_valid_alternative
+
+    bundle = tmp_path / "bundle"
+    (bundle / "environment").mkdir(parents=True)
+    (bundle / "environment" / "notes.md").write_text("Write `out.txt`.\n", encoding="utf-8")
+    (bundle / "instruction.md").write_text("Write `/workspace/out.txt`.\n", encoding="utf-8")
+    probe = {
+        "content": "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/bash\necho ok > /workspace/out.txt\n<<<END_FILE>>>",
+        "finish_reason": "stop",
+    }
+    cut_off = {
+        "content": "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/ba",
+        "finish_reason": "length",
+    }
+
+    # The first model is cut off once and is not asked again. The fallback model answers.
+    client = _ScriptedClient([cut_off, probe])
+    path, _ = generate_blind_valid_alternative(
+        bundle,
+        llm_client=client,
+        author_model="deepseek-ai/author",
+        alt_model="zai-org/reviewer",
+        fallback_alt_model="moonshotai/fallback",
+    )
+    assert path.read_text(encoding="utf-8").endswith("echo ok > /workspace/out.txt\n")
+    assert [c["model"] for c in client.calls] == ["zai-org/reviewer", "moonshotai/fallback"]
+    assert [c["stage_label"] for c in client.calls] == ["blind_valid_alt_r0", "blind_valid_alt_r0"]
+
+    # The last model in line still gets its one retry.
+    client = _ScriptedClient([cut_off, cut_off, probe])
+    generate_blind_valid_alternative(
+        bundle,
+        llm_client=client,
+        author_model="deepseek-ai/author",
+        alt_model="zai-org/reviewer",
+        fallback_alt_model="moonshotai/fallback",
+    )
+    assert [c["model"] for c in client.calls] == [
+        "zai-org/reviewer",
+        "moonshotai/fallback",
+        "moonshotai/fallback",
+    ]
+    assert client.calls[2]["stage_label"] == "blind_valid_alt_r0_len_retry"

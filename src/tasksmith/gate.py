@@ -1819,7 +1819,7 @@ def generate_blind_valid_alternative(
     for attempt in range(0, max_probe_repairs + 1):
         blocks: dict[str, str] | None = None
         last_exc: Exception | None = None
-        for mdl in models:
+        for idx, mdl in enumerate(models):
             try:
                 blocks = llm_client.complete_file_blocks(
                     model=mdl,
@@ -1829,6 +1829,8 @@ def generate_blind_valid_alternative(
                     extra_body={"reasoning_effort": "low"},
                     trajectory=trajectory,
                     stage_label=f"blind_valid_alt_r{attempt}",
+                    # A cut-off model hands over to the next one instead of trying again.
+                    retry_truncated=idx == len(models) - 1,
                 )
                 break
             except Exception as exc:

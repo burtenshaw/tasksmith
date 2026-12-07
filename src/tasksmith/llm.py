@@ -419,20 +419,20 @@ class RouterLLMClient:
         extra_body: dict[str, Any] | None = None,
         trajectory: TrajectoryLogger | None = None,
         stage_label: str = "llm_file_blocks",
+        retry_truncated: bool = True,
     ) -> dict[str, str]:
         """Call `complete()` expecting `<<<FILE: ...>>>` blocks, retrying once on a bad response.
 
         A response that stops at the output limit (`finish_reason == "length"`) is never parsed.
         Its last block is missing or cut short, and applying the blocks that did close would leave
-        the bundle half-edited. The retry depends on where the budget went:
+        the bundle half-edited. The retry doubles the budget, up to
+        `FILE_BLOCK_RETRY_TOKEN_CEILING`. When reasoning took half the budget or more, or no
+        content came back at all, the retry also sets `reasoning_effort` to `none`, because a
+        larger budget alone is spent on reasoning again.
 
-        - Reasoning took half the budget or more, or no content came back at all: a larger budget
-          is spent the same way, so the retry keeps the budget and sets `reasoning_effort` to
-          `none`.
-        - Otherwise the content itself was too long: the budget doubles, up to
-          `FILE_BLOCK_RETRY_TOKEN_CEILING`.
-
-        A second cut-off raises `TruncatedCompletionError`.
+        A second cut-off raises `TruncatedCompletionError`. So does the first one when
+        `retry_truncated` is false. Pass that when another model can take the request: a model
+        that ignores `reasoning_effort` repeats the same cut-off at full cost.
         """
         augmented = [dict(m) for m in messages]
         if augmented and augmented[-1].get("role") == "user":
@@ -479,6 +479,8 @@ class RouterLLMClient:
                 last_err = TruncatedCompletionError(
                     f"{model} stopped at the {budget}-token output limit during `{stage_label}`"
                 )
+                if not retry_truncated:
+                    raise last_err
                 reasoning_on = (extra_body or {}).get("reasoning_effort") not in (None, "none")
                 details = usage.get("completion_tokens_details") or {}
                 reasoning_tokens = int(details.get("reasoning_tokens") or 0)
@@ -486,8 +488,9 @@ class RouterLLMClient:
                     call_extra = {**(extra_body or {}), "reasoning_effort": "none"}
                     retry_note = _NO_CONTENT_RETRY_NOTE
                 else:
-                    budget = min(budget * 2, max(budget, FILE_BLOCK_RETRY_TOKEN_CEILING))
                     retry_note = _TRUNCATION_RETRY_NOTE
+                # With reasoning off the content can still be longer than the first budget.
+                budget = min(budget * 2, max(budget, FILE_BLOCK_RETRY_TOKEN_CEILING))
                 retry_suffix = "_len_retry"
                 continue
             try:
