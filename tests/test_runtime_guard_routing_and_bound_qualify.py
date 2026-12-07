@@ -273,7 +273,12 @@ def test_runtime_guard_inventory_diff_session_id_and_role_receipts(tmp_path: Pat
 
     sha1, inv1 = canonical_tree_inventory(d1, exclude_names=frozenset({"Dockerfile"}))
     assert "Dockerfile" not in inv1
-    assert inv1["sub/a.py"]["mode"] == "0644"
+    mode = inv1["sub/a.py"]["mode"]
+    if sys.platform == "win32":
+        # Windows has no POSIX permission bits, so `lstat` reports a synthesized mode.
+        assert len(mode) == 4 and set(mode) <= set("01234567")
+    else:
+        assert mode == "0644"
     assert len(sha1) == 64
 
     inv2 = dict(inv1)

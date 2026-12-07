@@ -55,7 +55,13 @@ def canonical_tree_inventory(
     overrides: Mapping[str, Path] | None = None,
     exclude_names: frozenset[str] = frozenset(),
 ) -> tuple[str, dict[str, dict[str, str]]]:
-    """Compute canonical SHA-256 and per-path entry metadata (kind, 4-digit octal mode, file sha256)."""
+    """Compute canonical SHA-256 and per-path entry metadata (kind, 4-digit octal mode, file sha256).
+
+    Mode bits come from the host's `lstat`. Windows has no POSIX permission bits and reports
+    synthesized values (`0666` or `0444` for files, `0777` for directories). A digest computed on
+    Windows therefore matches a sandbox tree only when the same host uploaded that tree, and never
+    a tree built independently on POSIX.
+    """
     inv: dict[str, dict[str, str]] = {}
     if root.is_dir():
         for p in sorted(root.rglob("*")):
