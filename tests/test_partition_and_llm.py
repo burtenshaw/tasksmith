@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import io
+import json
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from tasksmith.llm import (
+    FILE_BLOCK_RETRY_TOKEN_CEILING,
+    RouterLLMClient,
     TrajectoryLogger,
+    TruncatedCompletionError,
     ensure_distinct_model_families,
     extract_json_object,
     parse_file_blocks,
@@ -113,3 +120,131 @@ def test_cross_family_guard_and_secret_redaction(tmp_path: Path) -> None:
         'Here is the audit:\n```json\n{"verdict": "PASS", "fn_issues": []}\n```'
     )
     assert obj["verdict"] == "PASS"
+
+
+class _ScriptedClient(RouterLLMClient):
+    """`RouterLLMClient` whose `complete` replays scripted results and records every call."""
+
+    def __init__(self, results: list[dict[str, Any] | Exception]) -> None:
+        super().__init__(token="unit-test-token")
+        self._results = list(results)
+        self.calls: list[dict[str, Any]] = []
+
+    def complete(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        result = self._results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+_USER_TURN = [{"role": "user", "content": "Repair the bundle."}]
+_CUT_OFF = {
+    "content": (
+        "<<<FILE: tests/test_outputs.py>>>\nassert new_rule()\n<<<END_FILE>>>\n"
+        "<<<FILE: solution/solve.sh>>>\n#!/bin/bash\npython3 half_a_"
+    ),
+    "finish_reason": "length",
+}
+_COMPLETE = {
+    "content": (
+        "<<<FILE: tests/test_outputs.py>>>\nassert new_rule()\n<<<END_FILE>>>\n"
+        "<<<FILE: solution/solve.sh>>>\n#!/bin/bash\npython3 solve.py\n<<<END_FILE>>>"
+    ),
+    "finish_reason": "stop",
+}
+
+
+def test_file_blocks_retry_a_cut_off_response_with_a_larger_budget() -> None:
+    client = _ScriptedClient([_CUT_OFF, _COMPLETE])
+
+    files = client.complete_file_blocks(
+        model="author", messages=_USER_TURN, max_tokens=16384, stage_label="repair"
+    )
+
+    # The cut-off response closed its test block but lost the solution that matches it.
+    assert files == {
+        "tests/test_outputs.py": "assert new_rule()\n",
+        "solution/solve.sh": "#!/bin/bash\npython3 solve.py\n",
+    }
+    assert [c["max_tokens"] for c in client.calls] == [16384, 32768]
+    assert [c["stage_label"] for c in client.calls] == ["repair", "repair_len_retry"]
+    assert "OUTPUT LIMIT" in client.calls[1]["messages"][-1]["content"]
+
+
+def test_file_blocks_never_apply_a_response_cut_off_twice() -> None:
+    client = _ScriptedClient([_CUT_OFF, _CUT_OFF])
+
+    # The error names the largest budget tried, which is the doubled retry.
+    with pytest.raises(TruncatedCompletionError, match="32768-token output limit"):
+        client.complete_file_blocks(model="author", messages=_USER_TURN, max_tokens=16384)
+
+    assert issubclass(TruncatedCompletionError, ValueError)
+    assert len(client.calls) == 2
+
+
+def test_file_blocks_report_the_cut_off_when_the_larger_retry_is_rejected() -> None:
+    client = _ScriptedClient([_CUT_OFF, RuntimeError("LLM Router HTTP 400 for author")])
+
+    with pytest.raises(TruncatedCompletionError):
+        client.complete_file_blocks(model="author", messages=_USER_TURN, max_tokens=16384)
+
+
+def test_file_blocks_cap_the_retry_budget_and_keep_the_format_retry() -> None:
+    capped = _ScriptedClient([_CUT_OFF, _COMPLETE])
+    capped.complete_file_blocks(model="author", messages=_USER_TURN, max_tokens=40000)
+    assert [c["max_tokens"] for c in capped.calls] == [40000, FILE_BLOCK_RETRY_TOKEN_CEILING]
+
+    prose = {"content": "I will now explain the fix.", "finish_reason": "stop"}
+    formatted = _ScriptedClient([prose, _COMPLETE])
+    files = formatted.complete_file_blocks(
+        model="author", messages=_USER_TURN, max_tokens=16384, stage_label="repair"
+    )
+    assert sorted(files) == ["solution/solve.sh", "tests/test_outputs.py"]
+    assert [c["max_tokens"] for c in formatted.calls] == [16384, 16384]
+    assert formatted.calls[1]["stage_label"] == "repair_fmt_retry"
+    assert "FORMAT ERROR" in formatted.calls[1]["messages"][-1]["content"]
+
+
+def test_file_blocks_retry_when_the_budget_ran_out_before_any_content() -> None:
+    client = _ScriptedClient([TruncatedCompletionError("no content"), _COMPLETE])
+
+    files = client.complete_file_blocks(
+        model="author", messages=_USER_TURN, max_tokens=32768, stage_label="repair"
+    )
+
+    assert sorted(files) == ["solution/solve.sh", "tests/test_outputs.py"]
+    assert [c["max_tokens"] for c in client.calls] == [32768, FILE_BLOCK_RETRY_TOKEN_CEILING]
+    assert client.calls[1]["stage_label"] == "repair_len_retry"
+
+
+def test_complete_reports_an_exhausted_budget_once_without_repeating_the_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    usage = {"prompt_tokens": 900, "completion_tokens": 32768}
+    body = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}], "usage": usage}
+    requests: list[Any] = []
+
+    def _fake_urlopen(req: Any, timeout: float | None = None) -> io.BytesIO:
+        requests.append(req)
+        return io.BytesIO(json.dumps(body).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    client = RouterLLMClient(token="unit-test-token", max_retries=3)
+    traj_file = tmp_path / "traj.jsonl"
+
+    with pytest.raises(TruncatedCompletionError, match="32768-token output budget") as caught:
+        client.complete(
+            model="author",
+            messages=_USER_TURN,
+            max_tokens=32768,
+            trajectory=TrajectoryLogger(traj_file),
+            stage_label="repair",
+        )
+
+    # Repeating the same request at the same budget would end the same way.
+    assert len(requests) == 1
+    assert caught.value.usage == usage
+    logged = json.loads(traj_file.read_text(encoding="utf-8").splitlines()[-1])
+    assert logged["stage"] == "repair"
+    assert '"finish_reason": "length"' in json.dumps(logged)

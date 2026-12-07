@@ -21,6 +21,33 @@ DEFAULT_REVIEWER_FALLBACK = "moonshotai/Kimi-K3.1-Pro"
 DEFAULT_QUALIFY_MODEL = "Qwen/Qwen3-32B"
 DEFAULT_QWEN4_MODEL = DEFAULT_QUALIFY_MODEL
 DEFAULT_QWEN4_MAX_TOKENS = 24576
+# Largest output budget `complete_file_blocks` requests when it retries a cut-off response.
+FILE_BLOCK_RETRY_TOKEN_CEILING = 49152
+
+_FORMAT_RETRY_NOTE = (
+    "FORMAT ERROR: Your previous response omitted `<<<FILE: path>>>` blocks or truncated in prose. "
+    "Start line 1 IMMEDIATELY with `<<<FILE: relative/path>>>` followed by file contents and `<<<END_FILE>>>`. "
+    "Include ZERO prose."
+)
+_TRUNCATION_RETRY_NOTE = (
+    "OUTPUT LIMIT: Your previous response stopped at the output limit before its last "
+    "`<<<END_FILE>>>`, so none of it was applied. Emit every file that must change again, each in "
+    "full and each closed with `<<<END_FILE>>>`. Keep reasoning short and leave out files that "
+    "need no change."
+)
+
+
+class TruncatedCompletionError(ValueError):
+    """The model stopped at its output limit before it finished its answer.
+
+    `usage` carries the token usage of the cut-off call when the provider reported it, so callers
+    that track spend can still count it.
+    """
+
+    def __init__(self, message: str, *, usage: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage or {}
+
 
 _SECRET_RE = re.compile(
     r"hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}"
@@ -197,7 +224,27 @@ class RouterLLMClient:
                 msg = choices[0].get("message") or {}
                 content = msg.get("content")
                 if content is None or not str(content).strip():
-                    # Some reasoning models return reasoning_content if max_tokens truncated content
+                    if choices[0].get("finish_reason") == "length":
+                        # A reasoning model spent the whole budget before writing any content.
+                        # The same request at the same budget would end the same way, so this
+                        # is not retried here. The caller decides whether to raise the budget.
+                        if trajectory is not None:
+                            trajectory.log(
+                                stage_label,
+                                {
+                                    "model": model,
+                                    "messages": messages,
+                                    "response": "",
+                                    "finish_reason": "length",
+                                    "usage": data.get("usage") or {},
+                                    "elapsed_sec": elapsed,
+                                },
+                            )
+                        raise TruncatedCompletionError(
+                            f"{model} spent its {max_tokens}-token output budget before writing "
+                            f"any content during `{stage_label}`",
+                            usage=data.get("usage") or {},
+                        )
                     raise RuntimeError(
                         f"Empty message content from {model} (finish_reason={choices[0].get('finish_reason')})"
                     )
@@ -221,6 +268,8 @@ class RouterLLMClient:
                         },
                     )
                 return result
+            except TruncatedCompletionError:
+                raise
             except urllib.error.HTTPError as exc:
                 err_body = ""
                 with contextlib.suppress(Exception):
@@ -362,7 +411,13 @@ class RouterLLMClient:
         trajectory: TrajectoryLogger | None = None,
         stage_label: str = "llm_file_blocks",
     ) -> dict[str, str]:
-        """Call `complete()` expecting `<<<FILE: ...>>>` blocks, retrying once if prose omitted/truncated markers."""
+        """Call `complete()` expecting `<<<FILE: ...>>>` blocks, retrying once on a bad response.
+
+        A response that stops at the output limit (`finish_reason == "length"`) is never parsed.
+        Its last block is missing or cut short, and applying the blocks that did close would leave
+        the bundle half-edited. The retry doubles the budget up to
+        `FILE_BLOCK_RETRY_TOKEN_CEILING`, and a second cut-off raises `TruncatedCompletionError`.
+        """
         augmented = [dict(m) for m in messages]
         if augmented and augmented[-1].get("role") == "user":
             augmented[-1]["content"] = (
@@ -371,38 +426,52 @@ class RouterLLMClient:
                 "(emit ZERO prose, ZERO analysis, and ZERO scratchpad text outside `<<<FILE: path>>> ... <<<END_FILE>>>` blocks)."
             )
 
-        last_parse_err: Exception | None = None
+        last_err: ValueError | None = None
+        budget = max_tokens
+        retry_note: str | None = None
+        retry_suffix = "_fmt_retry"
         for attempt in range(2):
-            call_msgs = augmented
-            if attempt == 1:
-                call_msgs = [
-                    *augmented,
-                    {
-                        "role": "user",
-                        "content": (
-                            "FORMAT ERROR: Your previous response omitted `<<<FILE: path>>>` blocks or truncated in prose. "
-                            "Start line 1 IMMEDIATELY with `<<<FILE: relative/path>>>` followed by file contents and `<<<END_FILE>>>`. "
-                            "Include ZERO prose."
-                        ),
-                    },
-                ]
-            resp = self.complete(
-                model=model,
-                messages=call_msgs,
-                max_tokens=max_tokens,
-                temperature=temperature if attempt == 0 else 0.0,
-                timeout=timeout,
-                extra_body=extra_body,
-                trajectory=trajectory,
-                stage_label=stage_label if attempt == 0 else f"{stage_label}_fmt_retry",
+            call_msgs = (
+                augmented
+                if retry_note is None
+                else [*augmented, {"role": "user", "content": retry_note}]
             )
+            resp: dict[str, Any] | None = None
+            try:
+                resp = self.complete(
+                    model=model,
+                    messages=call_msgs,
+                    max_tokens=budget,
+                    temperature=temperature if attempt == 0 else 0.0,
+                    timeout=timeout,
+                    extra_body=extra_body,
+                    trajectory=trajectory,
+                    stage_label=stage_label if attempt == 0 else f"{stage_label}{retry_suffix}",
+                )
+            except TruncatedCompletionError:
+                # The budget ran out before any content. Handled below like a cut-off response.
+                pass
+            except RuntimeError as exc:
+                # A provider may reject the larger retry budget. The cut-off is the real failure.
+                if isinstance(last_err, TruncatedCompletionError):
+                    raise last_err from exc
+                raise
+            if resp is None or resp.get("finish_reason") == "length":
+                last_err = TruncatedCompletionError(
+                    f"{model} stopped at the {budget}-token output limit during `{stage_label}`"
+                )
+                budget = min(budget * 2, max(budget, FILE_BLOCK_RETRY_TOKEN_CEILING))
+                retry_note = _TRUNCATION_RETRY_NOTE
+                retry_suffix = "_len_retry"
+                continue
             try:
                 return parse_file_blocks(resp["content"])
             except ValueError as exc:
-                last_parse_err = exc
-                continue
-        assert last_parse_err is not None
-        raise last_parse_err
+                last_err = exc
+                retry_note = _FORMAT_RETRY_NOTE
+                retry_suffix = "_fmt_retry"
+        assert last_err is not None
+        raise last_err
 
 
 def _validate_rel_block_path(raw_rel: str) -> str:

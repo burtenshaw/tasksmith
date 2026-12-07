@@ -62,6 +62,10 @@ from tasksmith.seed import HoldoutScreener, seta_parent_stem
 
 VerifierMode = Literal["auto", "extend", "replace"]
 
+# Repair and escalation calls re-emit several whole files with reasoning enabled, and reasoning
+# tokens count against the output budget. At 16384 tokens a third of them were cut off.
+_REWRITE_MAX_TOKENS = 32768
+
 _TEXT_SNAPSHOT_SUFFIXES = frozenset(
     {
         ".py",
@@ -1197,7 +1201,7 @@ def evolve_track2_bundle(
                         {"role": "system", "content": sys_for_repair},
                         {"role": "user", "content": repair_prompt},
                     ],
-                    max_tokens=16384,
+                    max_tokens=_REWRITE_MAX_TOKENS,
                     temperature=0.1,
                     extra_body={"reasoning_effort": "low"},
                     trajectory=traj,
@@ -1292,7 +1296,7 @@ def evolve_track2_bundle(
                         {"role": "system", "content": sys_for_repair},
                         {"role": "user", "content": harden_prompt},
                     ],
-                    max_tokens=16384,
+                    max_tokens=_REWRITE_MAX_TOKENS,
                     temperature=0.2,
                     extra_body={"reasoning_effort": "low"},
                     trajectory=traj,
