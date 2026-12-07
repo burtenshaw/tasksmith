@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from tasksmith.gate import (
+    VENDORED_PYTEST_REL,
     HFSandboxBackend,
     LocalSubprocessBackend,
     SandboxBackend,
@@ -33,6 +34,7 @@ from tasksmith.gate import (
     resolve_pinned_image,
     run_five_control_gate,
     scrub_git_and_normalize_mtimes,
+    vendor_pytest_shim,
 )
 from tasksmith.inspectors import (
     INSPECTABLE_BINARY_SUFFIXES,
@@ -90,13 +92,34 @@ _TEXT_SNAPSHOT_SUFFIXES = frozenset(
 )
 
 
+def _offline_pytest_fallback_snippet(
+    *,
+    tests_dir: str = "/tests",
+    workspace_dir: str = "/workspace",
+    junit_path: str = "/logs/verifier/junit.xml",
+) -> str:
+    """Python source that runs the verifier when the image has no `pytest` executable.
+
+    The vendored fallback directory goes last on `sys.path`, so a real pytest in site-packages
+    still wins and the bundled copy is used only when nothing else provides `pytest`.
+    """
+    vendor_dir = f"{tests_dir}/{Path(VENDORED_PYTEST_REL).parent.name}"
+    return (
+        f"import sys; sys.path.insert(0, {workspace_dir!r}); sys.path.insert(0, {tests_dir!r}); "
+        f"sys.path.append({vendor_dir!r}); import pytest; "
+        "raise SystemExit(pytest.main(['-v', '--tb=short', '-p', 'no:cacheprovider', "
+        f"'--junitxml={junit_path}', '{tests_dir}/test_outputs.py']))"
+    )
+
+
 def _standardized_offline_pytest_sh() -> str:
     """Render offline separate-verifier `tests/test.sh`.
 
     Preserves `/tests` on `sys.path` even under `python3 -I` so sibling helper modules
     (`driver.py`, `rules.py`, `verify.py`) import cleanly, and maps pytest collection or
     internal errors (`rc` in 2, 3, 4) to `-1` in `reward.txt` so verifier crashes never
-    masquerade as `reward=0`.
+    masquerade as `reward=0`. When the image has no pytest at all, the run falls back to the
+    copy vendored at `tests/_vendor/pytest.py`.
     """
     return (
         "#!/usr/bin/env bash\n"
@@ -117,7 +140,7 @@ def _standardized_offline_pytest_sh() -> str:
         '  PYTHONPATH="/workspace:/tests:${PYTHONPATH:-}" "$PYTEST_BIN" /tests/test_outputs.py -v --tb=short -p no:cacheprovider --junitxml=/logs/verifier/junit.xml\n'
         "  rc=$?\n"
         "else\n"
-        "  python3 -I -c \"import sys, pytest; sys.path.insert(0, '/workspace'); sys.path.insert(0, '/tests'); raise SystemExit(pytest.main(['-v', '--tb=short', '-p', 'no:cacheprovider', '--junitxml=/logs/verifier/junit.xml', '/tests/test_outputs.py']))\"\n"
+        f'  python3 -I -c "{_offline_pytest_fallback_snippet()}"\n'
         "  rc=$?\n"
         "fi\n\n"
         'if [ "$rc" -eq 0 ]; then\n'
@@ -265,6 +288,7 @@ def _prepare_track2_child_base(
     test_sh = tests_dir / "test.sh"
     test_sh.write_text(_standardized_offline_pytest_sh(), encoding="utf-8")
     test_sh.chmod(0o755)
+    vendor_pytest_shim(child_dir)
     return env_dir, kept_helper_names
 
 
@@ -276,6 +300,8 @@ def _snapshot_parent_context(parent_dir: Path, max_total_chars: int = 48_000) ->
         if not p.is_file() or "__pycache__" in p.parts or ".git" in p.parts:
             continue
         rel = p.relative_to(parent_dir).as_posix()
+        if rel == VENDORED_PYTEST_REL:
+            continue
         suf = p.suffix.lower()
         if suf in {".pyc", ".png", ".jpg", ".gz", ".tar", ".whl"}:
             chunks.append(f"### {rel} (binary, {p.stat().st_size} bytes)")
@@ -701,7 +727,7 @@ def _apply_track2_files(
 ) -> None:
     """Write generated Track 2 files into `child_dir` while protecting scaffolding and blind probes."""
     for rel, body in files.items():
-        if rel in {"task.toml", "environment/Dockerfile", "tests/test.sh"}:
+        if rel in {"task.toml", "environment/Dockerfile", "tests/test.sh", VENDORED_PYTEST_REL}:
             continue
         if protect_valid_alternative and rel == "probes/valid_alternative.sh":
             continue
@@ -728,7 +754,7 @@ def _snapshot_child_for_repair(child_dir: Path, *, omit_valid_alternative: bool 
         if not p.is_file() or "__pycache__" in p.parts:
             continue
         rel = p.relative_to(child_dir).as_posix()
-        if rel in {"task.toml", "tests/test.sh"} or p.suffix == ".pyc":
+        if rel in {"task.toml", "tests/test.sh", VENDORED_PYTEST_REL} or p.suffix == ".pyc":
             continue
         if omit_valid_alternative and rel == "probes/valid_alternative.sh":
             continue

@@ -189,6 +189,22 @@ if __name__ == "__main__":
     raise SystemExit(_main(sys.argv[1:]))
 '''
 
+# Where an evolved bundle carries its own copy of the pytest fallback.
+VENDORED_PYTEST_REL = "tests/_vendor/pytest.py"
+
+
+def vendor_pytest_shim(bundle_dir: Path) -> Path:
+    """Write the stdlib pytest fallback into the bundle at `tests/_vendor/pytest.py`.
+
+    `tests/test.sh` falls back to this copy when the verifier image has no pytest. The bundle
+    then grades the same way under any harness, instead of scoring `0` wherever the harness does
+    not install a shim of its own.
+    """
+    path = bundle_dir / VENDORED_PYTEST_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_STDLIB_PYTEST_SHIM, encoding="utf-8")
+    return path
+
 
 def scrub_git_and_normalize_mtimes(bundle_dir: Path) -> None:
     """Scrub any `.git` directories/metadata and normalize all file mtimes in a Harbor bundle."""
@@ -1602,11 +1618,12 @@ class HFSandboxBackend:
                         )
                         self._upload_b64_tar(sbx_v, raw_bytes, src_path)
 
-                # Ensure pytest exists or install stdlib shim if needed
+                # A bundle that vendors its own pytest fallback is graded exactly as shipped.
+                # Any other bundle gets the shim installed when the image has no pytest.
                 has_pytest = sbx_v.run(
                     "python3 -I -c 'import pytest'", shell=True, check=False, timeout=15.0
                 )
-                if has_pytest.exit_code != 0:
+                if has_pytest.exit_code != 0 and not (bundle_dir / VENDORED_PYTEST_REL).is_file():
                     sp = sbx_v.run(
                         'python3 -I -c \'import os, sys; ps=[p for p in sys.path if p.endswith(("site-packages","dist-packages")) and os.path.isdir(p)]; print(ps[0] if ps else "/workspace")\'',
                         shell=True,

@@ -39,6 +39,7 @@ from tasksmith.context_budget import fit_tool_observations
 from tasksmith.gate import (
     _HARNESS_DOTDIRS,
     _STDLIB_PYTEST_SHIM,
+    VENDORED_PYTEST_REL,
     HFSandboxBackend,
     LocalSubprocessBackend,
     SandboxBackend,
@@ -658,7 +659,7 @@ def run_qwen4_blind_rollout(
                 has_pytest = sbx_v.run(
                     "python3 -I -c 'import pytest'", shell=True, check=False, timeout=15.0
                 )
-                if has_pytest.exit_code != 0:
+                if has_pytest.exit_code != 0 and not (bundle_dir / VENDORED_PYTEST_REL).is_file():
                     sp = sbx_v.run(
                         'python3 -I -c \'import os, sys; ps=[p for p in sys.path if p.endswith(("site-packages","dist-packages")) and os.path.isdir(p)]; print(ps[0] if ps else "/workspace")\'',
                         shell=True,

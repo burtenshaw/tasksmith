@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -9,13 +10,20 @@ from typing import Any
 import pytest
 
 from tasksmith.gate import (
+    VENDORED_PYTEST_REL,
     LocalSubprocessBackend,
     run_five_control_gate,
     scrub_git_and_normalize_mtimes,
+    vendor_pytest_shim,
 )
 from tasksmith.operator_loader import load_operator_pack
 from tasksmith.track1 import discover_coupled_subgraph, evolve_track1_bundle
-from tasksmith.track2 import evolve_track2_bundle
+from tasksmith.track2 import (
+    _offline_pytest_fallback_snippet,
+    _snapshot_child_for_repair,
+    _standardized_offline_pytest_sh,
+    evolve_track2_bundle,
+)
 
 
 class MockRouterLLMClient:
@@ -384,6 +392,9 @@ def test_track2_solution_first_executes_sandbox_before_test_alignment(tmp_path: 
     assert receipt.all_controls_passed, receipt.failure_reason
     assert meta["solution_first_observed"] is True
     assert meta["solution_idempotent"] is True
+    # The child ships its own pytest fallback, and repair prompts never show it to the author.
+    assert (child / VENDORED_PYTEST_REL).is_file()
+    assert "_vendor" not in _snapshot_child_for_repair(child)
     # Confirm Step 3 prompt actually received the observed `2000` / `1800` ground-truth numbers from Step 2!
     constraints = load_operator_pack("track2", "tighten_graded_constraint").prompt_text.strip()
     for call in mock_llm.calls[:2]:
@@ -413,3 +424,46 @@ def test_track2_solution_first_executes_sandbox_before_test_alignment(tmp_path: 
     bad_gate = run_five_control_gate(child, sandbox_backend=backend, llm_client=None)
     assert not bad_gate.all_controls_passed
     assert bad_gate.failure_stage == "ctrl_known_wrong_probe"
+
+
+def test_vendored_pytest_fallback_grades_a_bundle_on_an_image_without_pytest(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "bundle"
+    assert vendor_pytest_shim(bundle) == bundle / VENDORED_PYTEST_REL
+    tests_dir = bundle / "tests"
+    workspace = bundle / "workspace"
+    workspace.mkdir()
+    junit = tmp_path / "junit.xml"
+    snippet = _offline_pytest_fallback_snippet(
+        tests_dir=tests_dir.as_posix(),
+        workspace_dir=workspace.as_posix(),
+        junit_path=junit.as_posix(),
+    )
+
+    def _run(*flags: str, source: str = snippet) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", *flags, "-c", source], capture_output=True, text=True
+        )
+
+    # `-S` hides site-packages, which is what an image without pytest looks like.
+    (tests_dir / "test_outputs.py").write_text(
+        "import pytest\n\n\n@pytest.mark.parametrize('n', [1, 2])\ndef test_ok(n):\n    assert n > 0\n",
+        encoding="utf-8",
+    )
+    passing = _run("-S")
+    assert passing.returncode == 0, passing.stdout + passing.stderr
+    assert junit.is_file()
+
+    (tests_dir / "test_outputs.py").write_text(
+        "def test_bad():\n    assert 1 == 2\n", encoding="utf-8"
+    )
+    assert _run("-S").returncode == 1
+
+    # With site-packages visible, an installed pytest wins over the vendored copy.
+    probe = snippet.split("raise SystemExit")[0] + "print(pytest.__file__)"
+    assert "_vendor" not in _run(source=probe).stdout
+    assert "_vendor" in _run("-S", source=probe).stdout
+
+    # The shipped `tests/test.sh` runs the same fallback against the in-container paths.
+    assert _offline_pytest_fallback_snippet() in _standardized_offline_pytest_sh()
