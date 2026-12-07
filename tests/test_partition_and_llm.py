@@ -223,7 +223,47 @@ def test_file_blocks_turn_reasoning_off_when_it_used_the_whole_budget() -> None:
     assert client.calls[0]["extra_body"] == {"reasoning_effort": "low", "seed": 7}
     assert client.calls[1]["extra_body"] == {"reasoning_effort": "none", "seed": 7}
     assert client.calls[1]["stage_label"] == "repair_len_retry"
-    assert "before writing any file" in client.calls[1]["messages"][-1]["content"]
+    assert "Answer directly now" in client.calls[1]["messages"][-1]["content"]
+
+
+def test_file_blocks_turn_reasoning_off_when_it_crowded_out_the_content() -> None:
+    # The response has content, but reasoning took most of the budget before the cut-off.
+    crowded = {
+        **_CUT_OFF,
+        "usage": {
+            "completion_tokens": 32768,
+            "completion_tokens_details": {"reasoning_tokens": 30885},
+        },
+    }
+    client = _ScriptedClient([crowded, _COMPLETE])
+
+    client.complete_file_blocks(
+        model="author",
+        messages=_USER_TURN,
+        max_tokens=32768,
+        extra_body={"reasoning_effort": "low"},
+    )
+
+    assert [c["max_tokens"] for c in client.calls] == [32768, 32768]
+    assert client.calls[1]["extra_body"] == {"reasoning_effort": "none"}
+
+    # Little reasoning means the content itself was too long, so the budget doubles instead.
+    long_content = {
+        **_CUT_OFF,
+        "usage": {
+            "completion_tokens": 32768,
+            "completion_tokens_details": {"reasoning_tokens": 900},
+        },
+    }
+    client = _ScriptedClient([long_content, _COMPLETE])
+    client.complete_file_blocks(
+        model="author",
+        messages=_USER_TURN,
+        max_tokens=32768,
+        extra_body={"reasoning_effort": "low"},
+    )
+    assert [c["max_tokens"] for c in client.calls] == [32768, FILE_BLOCK_RETRY_TOKEN_CEILING]
+    assert client.calls[1]["extra_body"] == {"reasoning_effort": "low"}
 
 
 def test_file_blocks_raise_the_budget_when_reasoning_was_already_off() -> None:
