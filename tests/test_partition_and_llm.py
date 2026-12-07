@@ -206,16 +206,34 @@ def test_file_blocks_cap_the_retry_budget_and_keep_the_format_retry() -> None:
     assert "FORMAT ERROR" in formatted.calls[1]["messages"][-1]["content"]
 
 
-def test_file_blocks_retry_when_the_budget_ran_out_before_any_content() -> None:
+def test_file_blocks_turn_reasoning_off_when_it_used_the_whole_budget() -> None:
     client = _ScriptedClient([TruncatedCompletionError("no content"), _COMPLETE])
 
     files = client.complete_file_blocks(
-        model="author", messages=_USER_TURN, max_tokens=32768, stage_label="repair"
+        model="author",
+        messages=_USER_TURN,
+        max_tokens=32768,
+        extra_body={"reasoning_effort": "low", "seed": 7},
+        stage_label="repair",
     )
 
     assert sorted(files) == ["solution/solve.sh", "tests/test_outputs.py"]
-    assert [c["max_tokens"] for c in client.calls] == [32768, FILE_BLOCK_RETRY_TOKEN_CEILING]
+    # A larger budget would be spent on reasoning again, so the budget stays and reasoning goes.
+    assert [c["max_tokens"] for c in client.calls] == [32768, 32768]
+    assert client.calls[0]["extra_body"] == {"reasoning_effort": "low", "seed": 7}
+    assert client.calls[1]["extra_body"] == {"reasoning_effort": "none", "seed": 7}
     assert client.calls[1]["stage_label"] == "repair_len_retry"
+    assert "before writing any file" in client.calls[1]["messages"][-1]["content"]
+
+
+def test_file_blocks_raise_the_budget_when_reasoning_was_already_off() -> None:
+    for extra in (None, {"reasoning_effort": "none"}):
+        client = _ScriptedClient([TruncatedCompletionError("no content"), _COMPLETE])
+        client.complete_file_blocks(
+            model="author", messages=_USER_TURN, max_tokens=32768, extra_body=extra
+        )
+        assert [c["max_tokens"] for c in client.calls] == [32768, FILE_BLOCK_RETRY_TOKEN_CEILING]
+        assert client.calls[1]["extra_body"] == extra
 
 
 def test_complete_reports_an_exhausted_budget_once_without_repeating_the_request(

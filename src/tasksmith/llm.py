@@ -35,6 +35,11 @@ _TRUNCATION_RETRY_NOTE = (
     "full and each closed with `<<<END_FILE>>>`. Keep reasoning short and leave out files that "
     "need no change."
 )
+_NO_CONTENT_RETRY_NOTE = (
+    "OUTPUT LIMIT: Your previous attempt used its whole output budget before writing any file. "
+    "Answer directly now. Start line 1 with `<<<FILE: relative/path>>>` and emit every file that "
+    "must change, each in full and each closed with `<<<END_FILE>>>`."
+)
 
 
 class TruncatedCompletionError(ValueError):
@@ -415,8 +420,13 @@ class RouterLLMClient:
 
         A response that stops at the output limit (`finish_reason == "length"`) is never parsed.
         Its last block is missing or cut short, and applying the blocks that did close would leave
-        the bundle half-edited. The retry doubles the budget up to
-        `FILE_BLOCK_RETRY_TOKEN_CEILING`, and a second cut-off raises `TruncatedCompletionError`.
+        the bundle half-edited. The retry depends on what was cut off:
+
+        - Content was cut short: the budget doubles, up to `FILE_BLOCK_RETRY_TOKEN_CEILING`.
+        - No content at all: the model spent the budget on reasoning. A larger budget is spent the
+          same way, so the retry keeps the budget and sets `reasoning_effort` to `none`.
+
+        A second cut-off raises `TruncatedCompletionError`.
         """
         augmented = [dict(m) for m in messages]
         if augmented and augmented[-1].get("role") == "user":
@@ -428,6 +438,7 @@ class RouterLLMClient:
 
         last_err: ValueError | None = None
         budget = max_tokens
+        call_extra = extra_body
         retry_note: str | None = None
         retry_suffix = "_fmt_retry"
         for attempt in range(2):
@@ -444,12 +455,12 @@ class RouterLLMClient:
                     max_tokens=budget,
                     temperature=temperature if attempt == 0 else 0.0,
                     timeout=timeout,
-                    extra_body=extra_body,
+                    extra_body=call_extra,
                     trajectory=trajectory,
                     stage_label=stage_label if attempt == 0 else f"{stage_label}{retry_suffix}",
                 )
             except TruncatedCompletionError:
-                # The budget ran out before any content. Handled below like a cut-off response.
+                # The budget ran out before any content. Handled below.
                 pass
             except RuntimeError as exc:
                 # A provider may reject the larger retry budget. The cut-off is the real failure.
@@ -460,8 +471,13 @@ class RouterLLMClient:
                 last_err = TruncatedCompletionError(
                     f"{model} stopped at the {budget}-token output limit during `{stage_label}`"
                 )
-                budget = min(budget * 2, max(budget, FILE_BLOCK_RETRY_TOKEN_CEILING))
-                retry_note = _TRUNCATION_RETRY_NOTE
+                reasoning_on = (extra_body or {}).get("reasoning_effort") not in (None, "none")
+                if resp is None and reasoning_on:
+                    call_extra = {**(extra_body or {}), "reasoning_effort": "none"}
+                    retry_note = _NO_CONTENT_RETRY_NOTE
+                else:
+                    budget = min(budget * 2, max(budget, FILE_BLOCK_RETRY_TOKEN_CEILING))
+                    retry_note = _TRUNCATION_RETRY_NOTE
                 retry_suffix = "_len_retry"
                 continue
             try:
