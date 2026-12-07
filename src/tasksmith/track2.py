@@ -868,6 +868,8 @@ def evolve_track2_bundle(
     qwen4_screen_parallel: int = 1,
     max_escalations: int = 0,
     gate_passing_versions_dir: Path | None = None,
+    max_probe_repairs: int = 1,
+    max_crashed_probe_regenerations: int = 1,
     trajectory_path: Path | None = None,
 ) -> tuple[GateReceipt, dict[str, Any]]:
     """Run Track 2 complexity evolution + 5-control parity gate + optional Qwen4 anti-triviality escalation.
@@ -877,6 +879,12 @@ def evolve_track2_bundle(
     `gate_passing_versions_dir`, each version is saved there as `<child>__h<n>` before round
     `n + 1` rewrites it, and listed under `gate_passing_versions` in the metadata. A full
     qualification can then score every version and keep the one in the wanted band.
+
+    The blind valid-alternative probe is written by another model from the specification alone.
+    `max_probe_repairs` is how often that model may fix its own probe after a failed trial. A
+    probe that crashes before any test runs says nothing about the task, so it is written again,
+    up to `max_crashed_probe_regenerations` times per hardening pass, before the author is asked
+    to change a specification that may be correct.
     """
     parent_dir = parent_dir.resolve()
     child_task_id = child_dir.name
@@ -988,7 +996,7 @@ def evolve_track2_bundle(
                 author_model=author_model,
                 alt_model=reviewer_model,
                 fallback_alt_model=fallback_reviewer_model,
-                max_probe_repairs=1,
+                max_probe_repairs=max_probe_repairs,
                 trajectory=traj,
             )
 
@@ -1201,7 +1209,7 @@ def evolve_track2_bundle(
                 author_model=author_model,
                 alt_model=reviewer_model,
                 fallback_alt_model=fallback_reviewer_model,
-                max_probe_repairs=1,
+                max_probe_repairs=max_probe_repairs,
                 trajectory=traj,
             )
 
@@ -1225,6 +1233,7 @@ def evolve_track2_bundle(
 
     for hardening_pass in range(max_hardening_passes):
         passed_gate = False
+        crashed_probe_regenerations = 0
         for repair_round in range(0, max_repairs + 1):
             scrub_git_and_normalize_mtimes(child_dir)
             last_receipt = run_five_control_gate(
@@ -1252,11 +1261,19 @@ def evolve_track2_bundle(
 
             # If blind cross-family valid_alternative failed alone after oracle/replay/known_wrong passed,
             # try regenerating ONLY the blind alternate probe once before mutating the spec/verifier.
+            # A probe that crashed before any test ran is regenerated in later rounds too.
+            alt_ctrl = last_receipt.controls.get("valid_alt_probe")
+            alt_crashed = alt_ctrl is not None and alt_ctrl.actual_reward is None
+            regenerate_crashed = (
+                alt_crashed and crashed_probe_regenerations < max_crashed_probe_regenerations
+            )
             if (
                 blind_valid_alternative
                 and last_receipt.failure_stage == "ctrl_valid_alt_probe"
-                and repair_round == 0
+                and (repair_round == 0 or regenerate_crashed)
             ):
+                if repair_round > 0:
+                    crashed_probe_regenerations += 1
                 _, alt_rec = generate_blind_valid_alternative(
                     child_dir,
                     llm_client=llm_client,
@@ -1264,7 +1281,7 @@ def evolve_track2_bundle(
                     author_model=author_model,
                     alt_model=reviewer_model,
                     fallback_alt_model=fallback_reviewer_model,
-                    max_probe_repairs=1,
+                    max_probe_repairs=max_probe_repairs,
                     trajectory=traj,
                 )
                 total_repair_rounds += 1
@@ -1332,7 +1349,7 @@ def evolve_track2_bundle(
                             author_model=author_model,
                             alt_model=reviewer_model,
                             fallback_alt_model=fallback_reviewer_model,
-                            max_probe_repairs=1,
+                            max_probe_repairs=max_probe_repairs,
                             trajectory=traj,
                         )
             except ValueError:
@@ -1472,7 +1489,7 @@ def evolve_track2_bundle(
                         author_model=author_model,
                         alt_model=reviewer_model,
                         fallback_alt_model=fallback_reviewer_model,
-                        max_probe_repairs=1,
+                        max_probe_repairs=max_probe_repairs,
                         trajectory=traj,
                     )
                 continue

@@ -1134,3 +1134,88 @@ def test_track2_hardening_round_that_breaks_the_gate_restores_the_passing_bundle
     assert receipt.failure_stage == "qwen4_anti_triviality_failed"
     assert "Restored the last gate-passing bundle" in (receipt.failure_reason or "")
     assert receipt.anti_triviality is not None and receipt.anti_triviality.solved == 1
+
+
+def test_track2_writes_a_crashed_blind_probe_again_before_asking_the_author(tmp_path: Path) -> None:
+    parent = tmp_path / "easy-parent"
+    (parent / "environment" / "inputs").mkdir(parents=True)
+    (parent / "solution").mkdir()
+    (parent / "tests").mkdir()
+    (parent / "environment" / "inputs" / "in.json").write_text('{"n": 5}\n', encoding="utf-8")
+    (parent / "task.toml").write_text(
+        '[environment]\ndocker_image = "python:3.12-slim@sha256:' + ("c" * 64) + '"\n',
+        encoding="utf-8",
+    )
+    (parent / "instruction.md").write_text("Compute output.", encoding="utf-8")
+    (parent / "solution" / "solve.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    (parent / "tests" / "test.sh").write_text(
+        "#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8"
+    )
+    (parent / "tests" / "test_outputs.py").write_text(
+        "def test_p(): assert True\n", encoding="utf-8"
+    )
+
+    inst = (
+        "Read the input integer `n` from `/workspace/inputs/in.json`, compute the incremented output "
+        'value `m = n + 1`, and write a deterministic canonical JSON payload `{"m": 6}` to '
+        "`/workspace/outputs/out.json` offline without modifying any existing files under "
+        "`/workspace/inputs/`.\n\n"
+        "Ensure repeated invocations remain completely idempotent across back-to-back runs, produce "
+        "exact UTF-8 JSON formatting with the single integer key `m` matching the computed total, "
+        "verify that `/workspace/inputs/in.json` retains its original contents unchanged, and leave "
+        "the workspace directory clean with zero network calls or stray temporary files remaining."
+    )
+    step1 = (
+        "<<<FILE: solution/solve.sh>>>\n#!/bin/bash\nset -euo pipefail\nmkdir -p /workspace/outputs\n"
+        "echo '{\"m\": 6}' > /workspace/outputs/out.json\n<<<END_FILE>>>"
+    )
+    known_wrong = (
+        "<<<FILE: probes/known_wrong.sh>>>\n#!/bin/bash\nmkdir -p /workspace/outputs\n"
+        "echo '{\"m\": 0}' > /workspace/outputs/out.json\n<<<END_FILE>>>"
+    )
+    step3 = (
+        f"<<<FILE: instruction.md>>>\n{inst}\n<<<END_FILE>>>\n"
+        "<<<FILE: tests/test_outputs.py>>>\nimport json, pathlib\n"
+        "def test_m():\n    assert json.loads(pathlib.Path('/workspace/outputs/out.json').read_text()) == {'m': 6}\n"
+        "<<<END_FILE>>>\n" + known_wrong
+    )
+    parity = '{"verdict": "PASS", "fn_issues": [], "fp_issues": [], "brittle_assertions": [], "summary": "ok"}'
+    crashing_probe = "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/bash\nexit 3\n<<<END_FILE>>>"
+    working_probe = (
+        "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/bash\nmkdir -p /workspace/outputs\n"
+        "echo '{\"m\": 6}' > /workspace/outputs/out.json\n<<<END_FILE>>>"
+    )
+
+    llm = ScriptedLLM(
+        [
+            step1,
+            step3,
+            crashing_probe,  # first probe and its one repair both crash
+            crashing_probe,
+            parity,
+            crashing_probe,  # round 0: the probe is written again, and crashes again
+            crashing_probe,
+            known_wrong,  # the author repair changes nothing that matters
+            working_probe,  # round 1: the crashed probe is written once more, and works
+        ]
+    )
+    child = tmp_path / "easy-child"
+    receipt, meta = evolve_track2_bundle(
+        parent,
+        child,
+        operator_name="tighten_graded_constraint",
+        verifier_mode="replace",
+        llm_client=llm,  # type: ignore[arg-type]
+        sandbox_backend=LocalSubprocessBackend(python_executable=sys.executable),
+        blind_valid_alternative=True,
+        max_repairs=2,
+    )
+
+    assert receipt.all_controls_passed, receipt.failure_reason
+    stages = [c["stage"] for c in llm.calls]
+    # One author repair only. Without the extra regeneration the author would be asked again
+    # in round 1 and the working probe would never be written.
+    assert sum(1 for s in stages if s.startswith("track2_repair")) == 1
+    assert stages.count("blind_valid_alt_r0") == 3
+    assert stages[-1] == "blind_valid_alt_r0"
+    assert meta["repair_rounds_used"] == 3
