@@ -1114,9 +1114,17 @@ def test_track2_hardening_round_that_breaks_the_gate_restores_the_passing_bundle
         ),
         max_repairs=0,
         max_escalations=1,
+        gate_passing_versions_dir=tmp_path / "versions",
     )
     assert meta["hardening_rounds_used"] == 1
     assert meta["restored_gate_passing_bundle"] is True
+    # The version that passed the gate before the hardening round is saved on its own.
+    (version,) = meta["gate_passing_versions"]
+    saved = tmp_path / "versions" / "easy-child__h0"
+    assert version["path"] == str(saved) and version["hardening_rounds"] == 0
+    assert (version["screen_solved"], version["screen_valid"]) == (1, 1)
+    assert (saved / "tests" / "test_outputs.py").read_text(encoding="utf-8") == passing_tests
+    assert version["bundle_sha256"] == compute_bundle_sha256(saved)
     # The child on disk is the version that passed the gate, not the broken rewrite.
     assert (child / "tests" / "test_outputs.py").read_text(encoding="utf-8") == passing_tests
     assert receipt.bundle_sha256 == compute_bundle_sha256(child)

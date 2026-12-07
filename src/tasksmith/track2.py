@@ -829,9 +829,17 @@ def evolve_track2_bundle(
     qwen4_temperature: float = 0.0,
     qwen4_screen_parallel: int = 1,
     max_escalations: int = 0,
+    gate_passing_versions_dir: Path | None = None,
     trajectory_path: Path | None = None,
 ) -> tuple[GateReceipt, dict[str, Any]]:
-    """Run Track 2 complexity evolution + 5-control parity gate + optional Qwen4 anti-triviality escalation."""
+    """Run Track 2 complexity evolution + 5-control parity gate + optional Qwen4 anti-triviality escalation.
+
+    A hardening round replaces a bundle that passed the gate with a harder one. The screen that
+    triggers it is a small sample, so the easier version can be the better task. With
+    `gate_passing_versions_dir`, each version is saved there as `<child>__h<n>` before round
+    `n + 1` rewrites it, and listed under `gate_passing_versions` in the metadata. A full
+    qualification can then score every version and keep the one in the wanted band.
+    """
     parent_dir = parent_dir.resolve()
     child_task_id = child_dir.name
     traj = TrajectoryLogger(
@@ -1172,6 +1180,7 @@ def evolve_track2_bundle(
     fallback_receipt: GateReceipt | None = None
     fallback_screen: AntiTrivialityReceipt | None = None
     restored_gate_passing_bundle = False
+    gate_passing_versions: list[dict[str, Any]] = []
 
     run_anti_triv = anti_triviality_fn is not None or qwen4_client is not None
     max_hardening_passes = (max_escalations + 1) if run_anti_triv else 1
@@ -1371,6 +1380,24 @@ def evolve_track2_bundle(
             fallback_dir = _snapshot_bundle(child_dir, fallback_dir)
             fallback_receipt = last_receipt
             fallback_screen = screen
+            if gate_passing_versions_dir is not None:
+                assert last_receipt is not None
+                version_dir = gate_passing_versions_dir / (
+                    f"{child_task_id}__h{hardening_rounds_used - 1}"
+                )
+                if version_dir.exists():
+                    shutil.rmtree(version_dir)
+                version_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(child_dir, version_dir)
+                gate_passing_versions.append(
+                    {
+                        "hardening_rounds": hardening_rounds_used - 1,
+                        "path": str(version_dir),
+                        "bundle_sha256": last_receipt.bundle_sha256,
+                        "screen_solved": screen.solved,
+                        "screen_valid": screen.valid,
+                    }
+                )
             try:
                 hardened_files = llm_client.complete_file_blocks(
                     model=author_model,
@@ -1457,6 +1484,7 @@ def evolve_track2_bundle(
         "repair_rounds_used": total_repair_rounds,
         "hardening_rounds_used": hardening_rounds_used,
         "restored_gate_passing_bundle": restored_gate_passing_bundle,
+        "gate_passing_versions": gate_passing_versions,
         "anti_triviality": last_anti_triv.model_dump() if last_anti_triv else None,
     }
     return last_receipt, meta
