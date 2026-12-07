@@ -674,6 +674,8 @@ def evolve_track1_bundle(
     qwen4_max_turns: int = 25,
     qwen4_max_tokens: int = DEFAULT_QWEN4_MAX_TOKENS,
     qwen4_k_screen: int = 1,
+    qwen4_temperature: float = 0.0,
+    qwen4_screen_parallel: int = 1,
     max_escalations: int = 0,
     trajectory_path: Path | None = None,
 ) -> tuple[GateReceipt, dict[str, Any]]:
@@ -771,6 +773,8 @@ def evolve_track1_bundle(
                 k_screen=qwen4_k_screen,
                 max_turns=qwen4_max_turns,
                 max_tokens=qwen4_max_tokens,
+                temperature=qwen4_temperature,
+                max_parallel=qwen4_screen_parallel,
                 trajectory=traj,
             )
             screen = screen.model_copy(

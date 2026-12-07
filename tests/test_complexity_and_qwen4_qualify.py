@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import tasksmith.qualify as qualify_module
 from tasksmith.cli import main as cli_main
 from tasksmith.gate import (
     LocalSubprocessBackend,
@@ -22,12 +24,13 @@ from tasksmith.gate import (
     scrub_git_and_normalize_mtimes,
 )
 from tasksmith.inspectors import inspect_artifact, inspect_docx, inspect_sqlite, inspect_xlsx
-from tasksmith.models import BorrowedReceipt, RolloutAttempt
+from tasksmith.models import AntiTrivialityReceipt, BorrowedReceipt, RolloutAttempt
 from tasksmith.operator_loader import load_operator_pack
 from tasksmith.partition import audit_information_partition, count_words
 from tasksmith.qualify import (
     load_qwen4_attempts_jsonl,
     qualify_tasks_qwen4,
+    run_qwen4_anti_triviality_screen,
     run_qwen4_blind_rollout,
     write_evolve_inbox,
 )
@@ -947,3 +950,179 @@ def test_track2_qwen4_anti_triviality_rejects_persistent_easy_task_and_replace_v
     assert not receipt.all_controls_passed
     assert receipt.failure_stage == "qwen4_anti_triviality_failed"
     assert receipt.anti_triviality is not None and receipt.anti_triviality.hard_verified is False
+
+
+def _screen_attempt(slot: int, *, grade: int | None, void: bool = False) -> RolloutAttempt:
+    if void:
+        return RolloutAttempt(task_id="t", slot=slot, stage="anti_triviality", status="void")
+    return RolloutAttempt(
+        task_id="t",
+        slot=slot,
+        stage="anti_triviality",
+        status="completed",
+        verified_grade=grade,
+        executed_tests=3,
+        turns=10 + slot,
+    )
+
+
+def test_anti_triviality_screen_draws_same_slots_in_parallel_as_in_sequence(tmp_path: Path) -> None:
+    def run(max_parallel: int) -> tuple[AntiTrivialityReceipt, list[int]]:
+        seen: list[int] = []
+        lock = threading.Lock()
+
+        def rollout(_bundle: Path, slot: int) -> RolloutAttempt:
+            with lock:
+                seen.append(slot)
+            # Slot 0 is an infrastructure failure, so one replacement draw is needed.
+            return _screen_attempt(slot, grade=1, void=slot == 0)
+
+        receipt = run_qwen4_anti_triviality_screen(
+            tmp_path, rollout_fn=rollout, k_screen=3, max_void_retries=1, max_parallel=max_parallel
+        )
+        return receipt, sorted(seen)
+
+    sequential, seq_slots = run(1)
+    parallel, par_slots = run(3)
+    assert seq_slots == par_slots == [0, 1, 2, 3]
+    assert (sequential.valid, sequential.solved, sequential.void) == (3, 3, 1)
+    assert parallel.model_dump() == sequential.model_dump()
+    assert parallel.hard_verified is False
+
+
+def test_anti_triviality_screen_runs_draws_at_the_same_time(tmp_path: Path) -> None:
+    barrier = threading.Barrier(3, timeout=10.0)
+
+    def rollout(_bundle: Path, slot: int) -> RolloutAttempt:
+        # Every draw waits here until all three are in flight. Sequential draws would time out.
+        barrier.wait()
+        return _screen_attempt(slot, grade=0 if slot == 1 else 1)
+
+    receipt = run_qwen4_anti_triviality_screen(
+        tmp_path, rollout_fn=rollout, k_screen=3, max_parallel=3
+    )
+    assert (receipt.valid, receipt.solved) == (3, 2)
+    # One failed draw out of three is enough to call the bundle hard.
+    assert receipt.hard_verified is True
+
+
+def test_anti_triviality_screen_passes_temperature_to_the_rollout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def fake_rollout(bundle_dir: Path, **kwargs: Any) -> RolloutAttempt:
+        captured.append(kwargs)
+        return _screen_attempt(kwargs["slot"], grade=1)
+
+    monkeypatch.setattr(qualify_module, "run_qwen4_blind_rollout", fake_rollout)
+    receipt = run_qwen4_anti_triviality_screen(
+        tmp_path,
+        llm_client=object(),  # type: ignore[arg-type]
+        sandbox_backend=object(),  # type: ignore[arg-type]
+        k_screen=2,
+        max_turns=35,
+        temperature=1.0,
+        max_parallel=2,
+    )
+    assert receipt.solved == 2 and receipt.hard_verified is False
+    assert [c["temperature"] for c in captured] == [1.0, 1.0]
+    assert {c["max_turns"] for c in captured} == {35}
+
+    captured.clear()
+    run_qwen4_anti_triviality_screen(
+        tmp_path,
+        llm_client=object(),  # type: ignore[arg-type]
+        sandbox_backend=object(),  # type: ignore[arg-type]
+    )
+    # The default stays a single greedy draw.
+    assert [c["temperature"] for c in captured] == [0.0]
+
+
+def test_track2_hardening_round_that_breaks_the_gate_restores_the_passing_bundle(
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "easy-parent"
+    (parent / "environment" / "inputs").mkdir(parents=True)
+    (parent / "solution").mkdir()
+    (parent / "tests").mkdir()
+    (parent / "environment" / "inputs" / "in.json").write_text('{"n": 5}\n', encoding="utf-8")
+    (parent / "task.toml").write_text(
+        '[environment]\ndocker_image = "python:3.12-slim@sha256:' + ("c" * 64) + '"\n',
+        encoding="utf-8",
+    )
+    (parent / "instruction.md").write_text("Compute output.", encoding="utf-8")
+    (parent / "solution" / "solve.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    (parent / "tests" / "test.sh").write_text(
+        "#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8"
+    )
+    (parent / "tests" / "test_outputs.py").write_text(
+        "def test_p(): assert True\n", encoding="utf-8"
+    )
+
+    inst = (
+        "Read the input integer `n` from `/workspace/inputs/in.json`, compute the incremented output "
+        'value `m = n + 1`, and write a deterministic canonical JSON payload `{"m": 6}` to '
+        "`/workspace/outputs/out.json` offline without modifying any existing files under "
+        "`/workspace/inputs/`.\n\n"
+        "Ensure repeated invocations remain completely idempotent across back-to-back runs, produce "
+        "exact UTF-8 JSON formatting with the single integer key `m` matching the computed total, "
+        "verify that `/workspace/inputs/in.json` retains its original contents unchanged, and leave "
+        "the workspace directory clean with zero network calls or stray temporary files remaining."
+    )
+    step1 = (
+        "<<<FILE: solution/solve.sh>>>\n#!/bin/bash\nset -euo pipefail\nmkdir -p /workspace/outputs\n"
+        "echo '{\"m\": 6}' > /workspace/outputs/out.json\n<<<END_FILE>>>"
+    )
+    passing_tests = (
+        "import json, pathlib\n"
+        "def test_m():\n    assert json.loads(pathlib.Path('/workspace/outputs/out.json').read_text()) == {'m': 6}\n"
+    )
+    step3 = (
+        f"<<<FILE: instruction.md>>>\n{inst}\n<<<END_FILE>>>\n"
+        f"<<<FILE: tests/test_outputs.py>>>\n{passing_tests}<<<END_FILE>>>\n"
+        "<<<FILE: probes/known_wrong.sh>>>\n#!/bin/bash\nmkdir -p /workspace/outputs\n"
+        "echo '{\"m\": 0}' > /workspace/outputs/out.json\n<<<END_FILE>>>\n"
+        "<<<FILE: probes/valid_alternative.sh>>>\n#!/bin/bash\nmkdir -p /workspace/outputs\n"
+        "echo '{\"m\": 6}' > /workspace/outputs/out.json\n<<<END_FILE>>>"
+    )
+    parity = '{"verdict": "PASS", "fn_issues": [], "fp_issues": [], "brittle_assertions": [], "summary": "ok"}'
+    # The hardening rewrite changes the test but not the solution, so the oracle control fails.
+    broken_hardening = (
+        "<<<FILE: tests/test_outputs.py>>>\nimport json, pathlib\n"
+        "def test_m():\n    assert json.loads(pathlib.Path('/workspace/outputs/out.json').read_text()) == {'m': 7}\n"
+        "<<<END_FILE>>>"
+    )
+
+    llm = ScriptedLLM([step1, step3, parity, broken_hardening, parity])
+    child = tmp_path / "easy-child"
+    receipt, meta = evolve_track2_bundle(
+        parent,
+        child,
+        operator_name="tighten_graded_constraint",
+        verifier_mode="replace",
+        llm_client=llm,  # type: ignore[arg-type]
+        sandbox_backend=LocalSubprocessBackend(python_executable=sys.executable),
+        anti_triviality_fn=lambda bdir, slot: RolloutAttempt(
+            task_id=bdir.name,
+            slot=slot,
+            stage="anti_triviality",
+            model="Qwen/Qwen3-32B",
+            verified_grade=1,
+            executed_tests=1,
+            turns=2,
+        ),
+        max_repairs=0,
+        max_escalations=1,
+    )
+    assert meta["hardening_rounds_used"] == 1
+    assert meta["restored_gate_passing_bundle"] is True
+    # The child on disk is the version that passed the gate, not the broken rewrite.
+    assert (child / "tests" / "test_outputs.py").read_text(encoding="utf-8") == passing_tests
+    assert receipt.bundle_sha256 == compute_bundle_sha256(child)
+    assert all(control.passed for control in receipt.controls.values())
+    # It is reported as still solved by the screen, so a caller can score it anyway.
+    assert not receipt.all_controls_passed
+    assert receipt.failure_stage == "qwen4_anti_triviality_failed"
+    assert "Restored the last gate-passing bundle" in (receipt.failure_reason or "")
+    assert receipt.anti_triviality is not None and receipt.anti_triviality.solved == 1

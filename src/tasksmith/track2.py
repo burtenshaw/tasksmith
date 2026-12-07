@@ -784,6 +784,22 @@ def _snapshot_child_for_repair(child_dir: Path, *, omit_valid_alternative: bool 
     return "\n\n".join(snap_parts)[:52000]
 
 
+def _snapshot_bundle(bundle_dir: Path, previous: Path | None) -> Path:
+    """Copy `bundle_dir` to a fresh temporary directory, replacing an earlier snapshot."""
+    if previous is not None:
+        shutil.rmtree(previous, ignore_errors=True)
+    root = Path(tempfile.mkdtemp(prefix="ts-gate-passing-"))
+    shutil.copytree(bundle_dir, root / bundle_dir.name)
+    return root
+
+
+def _restore_bundle_snapshot(snapshot_root: Path, bundle_dir: Path) -> None:
+    """Replace `bundle_dir` with the bundle saved by `_snapshot_bundle`."""
+    if bundle_dir.exists():
+        shutil.rmtree(bundle_dir)
+    shutil.copytree(snapshot_root / bundle_dir.name, bundle_dir)
+
+
 def evolve_track2_bundle(
     parent_dir: Path,
     child_dir: Path,
@@ -810,6 +826,8 @@ def evolve_track2_bundle(
     qwen4_max_turns: int = 25,
     qwen4_max_tokens: int = DEFAULT_QWEN4_MAX_TOKENS,
     qwen4_k_screen: int = 1,
+    qwen4_temperature: float = 0.0,
+    qwen4_screen_parallel: int = 1,
     max_escalations: int = 0,
     trajectory_path: Path | None = None,
 ) -> tuple[GateReceipt, dict[str, Any]]:
@@ -1148,6 +1166,12 @@ def evolve_track2_bundle(
     total_repair_rounds = 0
     hardening_rounds_used = 0
     last_anti_triv: AntiTrivialityReceipt | None = None
+    # While a hardening round rewrites the bundle, the last version that passed the gate is kept
+    # here. A round that breaks the gate restores it instead of losing the child.
+    fallback_dir: Path | None = None
+    fallback_receipt: GateReceipt | None = None
+    fallback_screen: AntiTrivialityReceipt | None = None
+    restored_gate_passing_bundle = False
 
     run_anti_triv = anti_triviality_fn is not None or qwen4_client is not None
     max_hardening_passes = (max_escalations + 1) if run_anti_triv else 1
@@ -1267,6 +1291,30 @@ def evolve_track2_bundle(
             except ValueError:
                 break
 
+        if not passed_gate and fallback_dir is not None:
+            assert last_receipt is not None
+            assert fallback_receipt is not None and fallback_screen is not None
+            broke_at = last_receipt.failure_stage
+            _restore_bundle_snapshot(fallback_dir, child_dir)
+            restored_gate_passing_bundle = True
+            last_anti_triv = fallback_screen
+            last_receipt = fallback_receipt.model_copy(
+                update={
+                    "all_controls_passed": False,
+                    "failure_stage": "qwen4_anti_triviality_failed",
+                    "failure_reason": (
+                        f"Hardening round {hardening_rounds_used} failed the gate at `{broke_at}`. "
+                        f"Restored the last gate-passing bundle, which {qwen4_model} solved "
+                        f"{fallback_screen.solved}/{fallback_screen.valid}."
+                    ),
+                    "anti_triviality": fallback_screen,
+                }
+            )
+            traj.log(
+                "track2_hardening_restored_gate_passing_bundle",
+                {"hardening_round": hardening_rounds_used, "broke_at": broke_at},
+            )
+            break
         if not passed_gate or not run_anti_triv:
             break
 
@@ -1280,6 +1328,8 @@ def evolve_track2_bundle(
             k_screen=qwen4_k_screen,
             max_turns=qwen4_max_turns,
             max_tokens=qwen4_max_tokens,
+            temperature=qwen4_temperature,
+            max_parallel=qwen4_screen_parallel,
             trajectory=traj,
         )
         screen = screen.model_copy(
@@ -1318,6 +1368,9 @@ def evolve_track2_bundle(
                     child_dir, omit_valid_alternative=blind_valid_alternative
                 )
             )
+            fallback_dir = _snapshot_bundle(child_dir, fallback_dir)
+            fallback_receipt = last_receipt
+            fallback_screen = screen
             try:
                 hardened_files = llm_client.complete_file_blocks(
                     model=author_model,
@@ -1360,6 +1413,9 @@ def evolve_track2_bundle(
                 continue
             except ValueError as exc:
                 assert last_receipt is not None
+                # The rewrite may have been applied in part. Put the gate-passing bundle back.
+                _restore_bundle_snapshot(fallback_dir, child_dir)
+                restored_gate_passing_bundle = True
                 last_receipt = last_receipt.model_copy(
                     update={
                         "all_controls_passed": False,
@@ -1385,6 +1441,8 @@ def evolve_track2_bundle(
             break
 
     assert last_receipt is not None
+    if fallback_dir is not None:
+        shutil.rmtree(fallback_dir, ignore_errors=True)
     meta = {
         "parent_id": parent_dir.name,
         "child_id": child_task_id,
@@ -1398,6 +1456,7 @@ def evolve_track2_bundle(
         "solution_idempotent": ctx.observation.get("idempotent") if ctx.observation else None,
         "repair_rounds_used": total_repair_rounds,
         "hardening_rounds_used": hardening_rounds_used,
+        "restored_gate_passing_bundle": restored_gate_passing_bundle,
         "anti_triviality": last_anti_triv.model_dump() if last_anti_triv else None,
     }
     return last_receipt, meta

@@ -169,6 +169,8 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
             qwen4_max_turns=args.qwen4_max_turns,
             qwen4_max_tokens=args.qwen4_max_tokens,
             qwen4_k_screen=args.qwen4_k_screen,
+            qwen4_temperature=args.qwen4_temperature,
+            qwen4_screen_parallel=args.qwen4_screen_parallel,
             max_escalations=max_escalations,
         )
     else:
@@ -194,6 +196,8 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
             qwen4_max_turns=args.qwen4_max_turns,
             qwen4_max_tokens=args.qwen4_max_tokens,
             qwen4_k_screen=args.qwen4_k_screen,
+            qwen4_temperature=args.qwen4_temperature,
+            qwen4_screen_parallel=args.qwen4_screen_parallel,
             max_escalations=max_escalations,
         )
 
@@ -620,6 +624,18 @@ def build_parser() -> argparse.ArgumentParser:
             help="OpenAI-compatible endpoint URL for anti-triviality model (defaults to --router-url)",
         )
         p_ev.add_argument("--qwen4-k-screen", type=int, default=1)
+        p_ev.add_argument(
+            "--qwen4-temperature",
+            type=float,
+            default=0.0,
+            help="Sampling temperature of the anti-triviality screen (match the qualifier to predict it)",
+        )
+        p_ev.add_argument(
+            "--qwen4-screen-parallel",
+            type=int,
+            default=1,
+            help="Number of anti-triviality draws to run at the same time",
+        )
         p_ev.add_argument("--qwen4-max-turns", type=int, default=25)
         p_ev.add_argument("--qwen4-max-tokens", type=int, default=DEFAULT_QWEN4_MAX_TOKENS)
         p_ev.add_argument("--max-escalations", type=int, default=0)

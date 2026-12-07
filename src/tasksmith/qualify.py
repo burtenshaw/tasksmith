@@ -31,6 +31,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -941,9 +942,18 @@ def run_qwen4_anti_triviality_screen(
     max_void_retries: int = 1,
     max_turns: int = 25,
     max_tokens: int = DEFAULT_QWEN4_MAX_TOKENS,
+    temperature: float = 0.0,
+    max_parallel: int = 1,
     trajectory: TrajectoryLogger | None = None,
 ) -> AntiTrivialityReceipt:
-    """Screen a gated bundle blind (`K=1..2`, `temp=0.0`) to detect trivial saturation."""
+    """Screen a gated bundle blind to detect trivial saturation.
+
+    The defaults give a fast greedy screen (`K=1`, `temperature=0.0`). A screen only predicts the
+    full qualification when it uses the same model, turn budget and temperature. To match a
+    sampled K-draw qualifier, raise `k_screen`, set `temperature` to the qualifier's value, and
+    run the draws together with `max_parallel`. With `k_screen > 1` the bundle counts as hard
+    when at least one valid draw fails.
+    """
     if rollout_fn is None:
         if llm_client is None or sandbox_backend is None:
             raise ValueError(
@@ -960,7 +970,7 @@ def run_qwen4_anti_triviality_screen(
                 stage="anti_triviality",
                 max_turns=max_turns,
                 max_tokens=max_tokens,
-                temperature=0.0,
+                temperature=temperature,
                 trajectory=trajectory,
             )
 
@@ -973,16 +983,25 @@ def run_qwen4_anti_triviality_screen(
     next_slot = 0
     max_draws = k_screen + max_void_retries
 
+    def _run_wave(slots: list[int]) -> list[RolloutAttempt]:
+        if max_parallel <= 1 or len(slots) == 1:
+            return [rollout_fn(bundle_dir, slot_idx) for slot_idx in slots]
+        with ThreadPoolExecutor(max_workers=min(max_parallel, len(slots))) as pool:
+            return list(pool.map(lambda slot_idx: rollout_fn(bundle_dir, slot_idx), slots))
+
+    # Each wave draws the valid attempts still missing, so the number of draws is the same
+    # whether they run one at a time or together.
     while valid < k_screen and next_slot < max_draws:
-        att = rollout_fn(bundle_dir, next_slot)
-        attempts.append(att)
-        next_slot += 1
-        if _is_void_attempt(att):
-            void += 1
-        else:
-            valid += 1
-            if att.solved or (att.reward is not None and att.reward == 1.0):
-                solved += 1
+        wave = list(range(next_slot, min(next_slot + k_screen - valid, max_draws)))
+        next_slot = wave[-1] + 1
+        for att in _run_wave(wave):
+            attempts.append(att)
+            if _is_void_attempt(att):
+                void += 1
+            else:
+                valid += 1
+                if att.solved or (att.reward is not None and att.reward == 1.0):
+                    solved += 1
 
     turn_vals = [
         float(a.turns) for a in attempts if not _is_void_attempt(a) and a.turns is not None

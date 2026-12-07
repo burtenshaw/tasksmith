@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -154,6 +155,8 @@ class TrajectoryLogger:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Parallel screen draws share one logger, so each record is written under a lock.
+        self._lock = threading.Lock()
 
     def log(self, stage: str, payload: dict[str, Any]) -> None:
         record = {
@@ -162,7 +165,7 @@ class TrajectoryLogger:
             **payload,
         }
         serialized = redact_secrets(json.dumps(record, ensure_ascii=False))
-        with self.path.open("a", encoding="utf-8") as fh:
+        with self._lock, self.path.open("a", encoding="utf-8") as fh:
             fh.write(serialized + "\n")
 
 
