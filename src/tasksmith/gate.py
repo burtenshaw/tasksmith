@@ -224,6 +224,8 @@ if __name__ == "__main__":
 
 # Where an evolved bundle carries its own copy of the pytest fallback.
 VENDORED_PYTEST_REL = "tests/_vendor/pytest.py"
+# How long one sandbox may take to become ready before the start is tried again.
+SANDBOX_START_TIMEOUT_SEC = 240.0
 
 
 def vendor_pytest_shim(bundle_dir: Path) -> Path:
@@ -1314,6 +1316,8 @@ class HFSandboxBackend:
                     "labels": {self.label_prefix: label[:60]},
                     "token": self._token,
                     "forward_hf_token": False,
+                    # A busy namespace can take minutes to start a sandbox.
+                    "start_timeout": SANDBOX_START_TIMEOUT_SEC,
                 }
                 if self.namespace:
                     kwargs_sbx["namespace"] = self.namespace
@@ -1331,6 +1335,7 @@ class HFSandboxBackend:
                             "504",
                             "capacity",
                             "timeout",
+                            "did not become ready",
                             "ErrImagePull",
                             "Back-off pulling",
                         )

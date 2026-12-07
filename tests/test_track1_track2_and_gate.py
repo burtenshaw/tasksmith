@@ -19,6 +19,7 @@ from tasksmith.gate import (
 from tasksmith.operator_loader import load_operator_pack
 from tasksmith.track1 import discover_coupled_subgraph, evolve_track1_bundle
 from tasksmith.track2 import (
+    _apply_track2_files,
     _offline_pytest_fallback_snippet,
     _snapshot_child_for_repair,
     _standardized_offline_pytest_sh,
@@ -520,3 +521,61 @@ def test_fixtures_chain_and_mix_with_parametrize(answer, delta):
     unsupported = _run_suite("def test_needs_capsys(capsys):\n    assert capsys\n")
     assert unsupported.returncode == 1
     assert "'capsys' is not supported by the stdlib pytest fallback" in unsupported.stdout
+
+
+def test_apply_track2_files_keeps_oracle_copies_out_of_the_starter_workspace(
+    tmp_path: Path,
+) -> None:
+    child = tmp_path / "child"
+    ws = child / "environment"
+    (ws / "tools").mkdir(parents=True)
+    # An earlier response left a copy of the oracle in the starter workspace.
+    (ws / "tools" / "solve.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+
+    _apply_track2_files(
+        child,
+        ws,
+        {
+            "workspace/solve.sh": "#!/bin/bash\necho leaked\n",
+            "workspace/tests/test_outputs.py": "def test_leak(): pass\n",
+            "workspace/run.sh": "#!/bin/bash\necho ok\n",
+            "solution/solve.sh": "#!/bin/bash\necho oracle\n",
+            "tests/test_outputs.py": "def test_ok(): pass\n",
+        },
+    )
+
+    assert sorted(p.relative_to(ws).as_posix() for p in ws.rglob("*") if p.is_file()) == ["run.sh"]
+    # The real oracle and verifier are untouched.
+    assert (child / "solution" / "solve.sh").is_file()
+    assert (child / "tests" / "test_outputs.py").is_file()
+
+
+def test_sandbox_start_is_retried_when_the_sandbox_is_slow_to_become_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import huggingface_hub
+
+    from tasksmith.gate import SANDBOX_START_TIMEOUT_SEC, HFSandboxBackend
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_create(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("Sandbox job 6b17 did not become ready within 120s.")
+        return "sandbox"
+
+    monkeypatch.setattr(
+        huggingface_hub,
+        "Sandbox",
+        type("Sandbox", (), {"create": staticmethod(fake_create)}),
+        raising=False,
+    )
+    monkeypatch.setattr("tasksmith.gate.time.sleep", lambda _s: None)
+    backend = HFSandboxBackend(sandbox_token="unit-test-token", namespace="org")
+
+    assert (
+        backend._create_sandbox_with_retry("img@sha256:" + "a" * 64, "none", "label") == "sandbox"
+    )
+    assert len(calls) == 2
+    assert calls[0]["start_timeout"] == SANDBOX_START_TIMEOUT_SEC

@@ -721,6 +721,10 @@ def observe_solution_in_sandbox(
         }
 
 
+# Starter-workspace file names that the static check always rejects as a leaked oracle or verifier.
+_WORKSPACE_LEAK_NAMES = frozenset({"solve.sh", "test_outputs.py"})
+
+
 def _apply_track2_files(
     child_dir: Path,
     ws_dir: Path,
@@ -728,11 +732,21 @@ def _apply_track2_files(
     *,
     protect_valid_alternative: bool = False,
 ) -> None:
-    """Write generated Track 2 files into `child_dir` while protecting scaffolding and blind probes."""
+    """Write generated Track 2 files into `child_dir` while protecting scaffolding and blind probes.
+
+    The oracle and the verifier never belong in the starter workspace. A response cannot delete
+    a file, so a copy written there once would fail the static check in every repair round.
+    Such copies are not written, and any that exist are removed.
+    """
     for rel, body in files.items():
         if rel in {"task.toml", "environment/Dockerfile", "tests/test.sh", VENDORED_PYTEST_REL}:
             continue
         if protect_valid_alternative and rel == "probes/valid_alternative.sh":
+            continue
+        if (
+            rel.startswith(("workspace/", "environment/"))
+            and Path(rel).name in _WORKSPACE_LEAK_NAMES
+        ):
             continue
         if rel.startswith("environment/workspace/"):
             sub = rel.removeprefix("environment/workspace/")
@@ -749,6 +763,11 @@ def _apply_track2_files(
         dest.write_text(body, encoding="utf-8")
         if dest.suffix == ".sh":
             dest.chmod(0o755)
+    if ws_dir.is_dir():
+        for leaked in [
+            p for p in ws_dir.rglob("*") if p.is_file() and p.name in _WORKSPACE_LEAK_NAMES
+        ]:
+            leaked.unlink()
 
 
 def _snapshot_child_for_repair(child_dir: Path, *, omit_valid_alternative: bool = False) -> str:
