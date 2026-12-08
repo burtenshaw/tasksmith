@@ -15,7 +15,7 @@ When training coding and terminal RL agents with group-relative objectives (such
 2. **Two-Track Complexity Evolution (`tasksmith evolve` / `tasksmith generate`)**
    - **Information Partition Rule:** Every tested behavior must be 100% determined by `instruction.md` $\cup$ `/workspace/`, while `instruction.md` remains concise (`80–180` words, colleague-handoff style) and omits internal file paths or call chains discoverable in `/workspace/`.
    - **Track 1 — Real-Artifact Backtracking (`context_relocation`, `subgraph_ablation`):** Preserves the untouched human repository commit in `solution/` while relocating diagnostic fixtures into `/workspace/context/` and widening single-hunk PR edits along coupled AST caller/callee/validation subgraphs (CodeMidas Rung 2/3).
-   - **Track 2 — Solution-First Recursive Worlds (`seta_increase_difficulty`, `extend_dag_length`, `tighten_graded_constraint`):** Extends `/workspace/` fixtures and executable `solution/solve.sh` *first*, runs `solve.sh` twice in an isolated container to verify idempotency and capture ground-truth outputs, and then aligns `tests/` and `instruction.md` to observed execution.
+   - **Track 2 — Solution-First Recursive Worlds (`seta_increase_difficulty`, `extend_dag_length`, `tighten_graded_constraint`, `recalc_workbook`):** Extends `/workspace/` fixtures and executable `solution/solve.sh` *first*, runs `solve.sh` twice in an isolated container to verify idempotency and capture ground-truth outputs, and then aligns `tests/` and `instruction.md` to observed execution.
 
 3. **5-Control Separate-Verifier Gate + Cross-Family Blind Parity Judge (`tasksmith gate`)**
    - **Blind Cross-Family Judge:** Enforces distinct model families between authoring and parity auditing; inspects `instruction.md` + `/workspace/` manifest + `tests/` *without* `solution/` to block undocumented literals and trivial shortcuts.
@@ -25,6 +25,12 @@ When training coding and terminal RL agents with group-relative objectives (such
    - Joint structural-complexity $\times$ quality sibling scorer over `{Parent, G1, G2, ...}` with `DeitaFiltering` greedy cosine-diversity selection.
    - Two-stage `K=2 -> K=8` rollout calibration, pass-rate-gated group-relative length/tool reward (`adjusted_group_rewards`), and append-only `pipectl` v1 event logging.
 
+5. **Model Qualification (`tasksmith qualify`)**
+   - Counts solved draws per task and assigns a band (`all_fail`, `mixed`, `all_pass`) and a tier. A task needs `--min-valid` graded draws to get a band. Void draws never count as failures.
+   - Reads draws from a JSONL file (`--attempts`), or rolls a model out on bundles in sandboxes (`--bundles`). `--strict-bound` also checks the execution identity, trace digest and role receipts of each draw.
+   - Writes saturated tasks to `--evolve-inbox`, which feeds the next `tasksmith evolve` round.
+   - `tasksmith evolve --anti-triviality` runs the same kind of screen on a new child before admission and hardens a child the screen model solves too often.
+
 ## Installation
 
 ```bash
@@ -32,6 +38,17 @@ pip install tasksmith
 # From a checkout, with the optional HF sandbox backend:
 uv sync --group dev --extra sandbox
 ```
+
+## Requirements and Configuration
+
+The package depends on `numpy` and `pydantic`. It needs two external services, and both are replaceable.
+
+- **Model calls:** `evolve`, `gate` and live `qualify` call an OpenAI-compatible chat-completions endpoint. The default is the Hugging Face Inference Router (`https://router.huggingface.co/v1/chat/completions`). Point `--router-url` (or `--endpoint-url` for `qualify`) at any other compatible server, such as a local vLLM instance. The token is read from `HF_INFERENCE_TOKEN`, then `HF_TOKEN`.
+- **Sandboxes:** `--backend hf-sandbox` (the default) runs the gate controls and live rollouts in Hugging Face Sandboxes through `huggingface_hub`, installed by the `sandbox` extra. The token is read from `HF_SANDBOX_TOKEN`, then `HF_TOKEN`. `--backend local` runs the same controls as local subprocesses, which suits development and tests.
+- **Secrets:** tokens come from the environment or from the file given as `--env-file`. They are redacted from logs, exceptions and trajectory files.
+- **Models:** the author defaults to `deepseek-ai/DeepSeek-V4.1-Flash-1017` and the blind reviewer to `zai-org/GLM-5.3`. Any pair works as long as the two come from different model families.
+
+No other provider SDK is required, and the unit tests run offline.
 
 ## Quickstart
 
@@ -53,6 +70,10 @@ tasksmith gate ./evolved/example-repo-task-g1 --normalize-first
 # Rank sibling candidates and evaluate K=2 -> K=8 calibration
 tasksmith rank ./candidates.jsonl --top-k 20
 tasksmith calibrate --attempts ./attempts.jsonl
+
+# Qualify tasks from recorded draws and route saturated ones to the next evolve round
+tasksmith qualify --attempts ./draws.jsonl --k-full 8 --min-valid 6 \
+  --evolve-inbox ./evolve_inbox.jsonl -o qualified.json
 ```
 
 For behavioral calibration, the rollout producer should record `verified_grade`
