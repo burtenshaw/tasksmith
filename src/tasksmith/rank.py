@@ -49,6 +49,12 @@ _CLI_TOOL_CANDIDATES = {
     "xargs",
 }
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+# Shell syntax that ends one word of a solve script and starts the next.
+_SHELL_WORD_SPLIT_RE = re.compile(r"[\s;|&()<>{}`$=\"']+")
+_VERSION_SUFFIX_RE = re.compile(r"[-.]\d+(?:\.\d+)*$")
+# Calls that assert without an `assert` statement: `pytest.raises` and the `assert*` helpers of
+# unittest and numpy.testing.
+_ASSERTING_CALL_PREFIX = "assert"
 
 
 def _workspace_dir(bundle_dir: Path) -> Path:
@@ -61,7 +67,31 @@ def _workspace_dir(bundle_dir: Path) -> Path:
     return bundle_dir / "environment"
 
 
+def _cli_tools_in(script: str) -> set[str]:
+    """Return the known CLI tools a shell script names as whole words.
+
+    Words are split on whitespace and shell separators. A regex word boundary cannot do this:
+    no boundary follows `+`, so `g++` would never match. A path counts by its last component
+    and a versioned name by its base, so `/usr/bin/g++-12` is `g++` and `python3.12` is
+    `python3`. A file name such as `sort.py` is not the `sort` tool.
+    """
+    tools: set[str] = set()
+    for word in _SHELL_WORD_SPLIT_RE.split(script):
+        name = word.rsplit("/", 1)[-1]
+        if name not in _CLI_TOOL_CANDIDATES:
+            name = _VERSION_SUFFIX_RE.sub("", name)
+        if name in _CLI_TOOL_CANDIDATES:
+            tools.add(name)
+    return tools
+
+
 def _count_pytest_assertions(py_text: str) -> int:
+    """Count the checks a test module makes, each one once.
+
+    An `assert` statement is one check, whatever it compares against: `pytest.approx` inside
+    it is part of the same check. A call counts when it asserts on its own, as
+    `pytest.raises` and the `assert*` helpers do.
+    """
     try:
         tree = ast.parse(py_text)
     except SyntaxError:
@@ -77,7 +107,7 @@ def _count_pytest_assertions(py_text: str) -> int:
                 if isinstance(fn, ast.Name)
                 else (fn.attr if isinstance(fn, ast.Attribute) else "")
             )
-            if name in {"raises", "approx", "assertEqual", "assertTrue", "assertAlmostEqual"}:
+            if name == "raises" or name.startswith(_ASSERTING_CALL_PREFIX):
                 count += 1
     return max(count, 1)
 
@@ -104,9 +134,7 @@ def extract_structural_features(bundle_dir: Path) -> StructuralFeatures:
         if (sol_dir / "solve.sh").is_file()
         else ""
     )
-    cli_tools = {
-        tok for tok in re.findall(r"\b[a-z0-9_+-]+\b", solve_sh) if tok in _CLI_TOOL_CANDIDATES
-    }
+    cli_tools = _cli_tools_in(solve_sh)
 
     # Estimate oracle diff lines & files touched (reference files vs starter workspace, plus solve.sh body)
     diff_lines = 0

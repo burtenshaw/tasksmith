@@ -85,8 +85,10 @@ def run_two_stage_calibration(
 ) -> tuple[CalibrationSummary, dict[str, list[RolloutAttempt]]]:
     """Screen candidates and confirm a difficulty outcome only after all full-stage slots are valid.
 
-    Supply previously confirmed baselines in parent_pass_rates, or include their valid
-    counts in parent_valid_counts when replaying a mixture of complete and partial parents.
+    Supply previously confirmed baselines in parent_pass_rates. When some of those baselines
+    are partial, also pass every parent's valid count in parent_valid_counts: a parent with
+    fewer than k_full valid attempts gives no comparison. A parent that has a pass rate and
+    no count is an error, because its baseline can be neither trusted nor ruled out.
     """
     if k_screen < 1 or k_full <= k_screen:
         raise ValueError(
@@ -100,6 +102,19 @@ def run_two_stage_calibration(
 
     parent_by_task = parent_by_task or {}
     parent_pass_rates = parent_pass_rates or {}
+    if parent_valid_counts is not None:
+        uncounted = sorted(
+            {
+                pid
+                for pid in parent_by_task.values()
+                if pid in parent_pass_rates and pid not in parent_valid_counts
+            }
+        )
+        if uncounted:
+            raise ValueError(
+                f"parent_valid_counts has no entry for {len(uncounted)} parent(s) with a pass "
+                f"rate: {', '.join(uncounted[:5])}"
+            )
     arm_by_task = arm_by_task or {}
     operator_by_task = operator_by_task or {}
     attempts_by_task: dict[str, list[RolloutAttempt]] = {tid: [] for tid in task_ids}
@@ -131,6 +146,7 @@ def run_two_stage_calibration(
 
     # Determine promotion set from K=2 (optionally ordered by Deita sibling ranker)
     eligible_for_k8: list[str] = []
+    dropped_all_pass: set[str] = set()
     k2_stats: dict[str, tuple[int, int, float | None]] = {}
     for tid in task_ids:
         atts = attempts_by_task[tid]
@@ -139,6 +155,7 @@ def run_two_stage_calibration(
         rate = round(solved / valid, 4) if valid == k_screen else None
         k2_stats[tid] = (valid, solved, rate)
         if drop_k2_all_pass and valid == k_screen and solved == k_screen:
+            dropped_all_pass.add(tid)
             continue
         eligible_for_k8.append(tid)
 
@@ -200,7 +217,12 @@ def run_two_stage_calibration(
         )
         pid = parent_by_task.get(tid)
         p_rate = parent_pass_rates.get(pid) if pid else None
-        if parent_valid_counts is not None and parent_valid_counts.get(pid) != k_full:
+        if (
+            p_rate is not None
+            and parent_valid_counts is not None
+            and parent_valid_counts[pid] != k_full
+        ):
+            # A partial baseline cannot confirm a difference.
             p_rate = None
         delta_pr = round(pr - p_rate, 4) if pr is not None and p_rate is not None else None
         hardened: bool | None = None
@@ -215,6 +237,9 @@ def run_two_stage_calibration(
                 arm=arm_by_task.get(tid, ""),
                 operator=operator_by_task.get(tid, ""),
                 promoted_to_k8=promoted,
+                k2_drop_reason=None
+                if promoted
+                else ("all_pass" if tid in dropped_all_pass else "promote_budget"),
                 k2_valid=k2_v,
                 k2_solved=k2_s,
                 k2_pass_rate=k2_r,
@@ -240,7 +265,9 @@ def run_two_stage_calibration(
     mixed_n = sum(1 for r in records if r.outcome == "mixed")
     all_pass_n = sum(1 for r in records if r.outcome == "all_pass")
     all_fail_n = sum(1 for r in records if r.outcome == "all_fail")
-    insuff_n = sum(1 for r in records if r.outcome == "insufficient")
+    # A task the screen did not promote has too few attempts by design. Only a promoted task
+    # is insufficient: its full stage ran and lacks valid attempts.
+    insuff_n = sum(1 for r in records if r.outcome == "insufficient" and r.promoted_to_k8)
     dir_rate = round(sum(hardened_flags) / len(hardened_flags), 4) if hardened_flags else None
 
     summary = CalibrationSummary(
@@ -248,6 +275,8 @@ def run_two_stage_calibration(
         screened_at_k2=len(task_ids),
         promoted_to_k8=len(promoted_set),
         dropped_at_k2=len(task_ids) - len(promoted_set),
+        dropped_k2_all_pass=sum(1 for r in records if r.k2_drop_reason == "all_pass"),
+        dropped_over_budget=sum(1 for r in records if r.k2_drop_reason == "promote_budget"),
         rollouts_executed=rollouts_exec,
         naive_k8_rollouts=naive_k8,
         rollout_savings_fraction=savings,

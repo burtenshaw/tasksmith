@@ -16,7 +16,12 @@ from tasksmith.calibrate import (
 from tasksmith.cli import main as cli_main
 from tasksmith.models import RolloutAttempt, SiblingCandidate, StructuralFeatures
 from tasksmith.pipectl_events import PipectlEventWriter
-from tasksmith.rank import DeitaFiltering
+from tasksmith.rank import (
+    DeitaFiltering,
+    _cli_tools_in,
+    _count_pytest_assertions,
+    extract_structural_features,
+)
 from tasksmith.submissions import retain_submission
 
 
@@ -127,11 +132,15 @@ def test_two_stage_k2_to_k8_calibration_and_cli(tmp_path: Path) -> None:
     assert summary.rollouts_executed == 2 + 8 * 3  # 26 vs 32 naive
     assert summary.mixed_count == 2
     assert summary.all_pass_count == 0
-    assert summary.insufficient_count == 1
     assert summary.all_fail_count == 1
+    # The screen chose not to run t_easy further. That is a drop, not an invalid rollout.
+    assert summary.insufficient_count == 0
+    assert (summary.dropped_k2_all_pass, summary.dropped_over_budget) == (1, 0)
     assert summary.directional_hardening_rate == 1.0  # Three complete comparisons.
     easy = next(r for r in summary.records if r.task_id == "t_easy")
     assert easy.k2_pass_rate == 1.0 and easy.delta_pass_rate is None
+    assert (easy.outcome, easy.k2_drop_reason) == ("insufficient", "all_pass")
+    assert all(r.k2_drop_reason is None for r in summary.records if r.promoted_to_k8)
 
     eff = evaluate_k2_screen_efficiency(full_map)
     assert eff["mixed_recall"] == 1.0
@@ -225,6 +234,116 @@ def test_online_receipt_identity_and_incomplete_parent_comparison() -> None:
     assert summary.all_fail_count == 1
     assert summary.directional_hardening_rate is None and summary.records[0].delta_pass_rate is None
     assert evaluate_k2_screen_efficiency({"missing": []})["mixed_recall"] is None
+
+    # A parent with a pass rate and no valid count is rejected before any rollout runs.
+    calls: list[str] = []
+
+    def counting(tid: str, slot: int, stage: str) -> RolloutAttempt:
+        calls.append(tid)
+        return RolloutAttempt(task_id=tid, slot=slot, reward=0)
+
+    with pytest.raises(ValueError, match=r"no entry for 1 parent\(s\) with a pass rate: parent"):
+        run_two_stage_calibration(
+            ["child"],
+            counting,
+            parent_by_task={"child": "parent"},
+            parent_pass_rates={"parent": 1.0},
+            parent_valid_counts={"another-parent": 8},
+        )
+    assert calls == []
+    # A parent without a pass rate needs no count: there is no baseline to qualify.
+    summary, _ = run_two_stage_calibration(
+        ["child"],
+        counting,
+        parent_by_task={"child": "unscored-parent"},
+        parent_valid_counts={},
+    )
+    assert summary.records[0].parent_pass_rate is None
+
+
+def test_screen_drops_and_invalid_rollouts_are_counted_apart() -> None:
+    # easy: 2/2 at the screen, dropped as all-pass.
+    # kept: promoted, 8 valid attempts, 4 solved.
+    # broken: promoted, one full-stage attempt errors, so 7 valid attempts.
+    # late: eligible, but the promotion budget of 2 is used up.
+    solves = {
+        "easy": [1, 1],
+        "kept": [1, 0, 1, 0, 1, 0, 0, 1],
+        "broken": [0, 1, 0, 0, 0, 0, 0, 0],
+        "late": [0, 1],
+    }
+
+    def rollout(tid: str, slot: int, stage: str) -> RolloutAttempt:
+        solved = bool(solves[tid][slot])
+        error = "sandbox lost" if (tid, slot) == ("broken", 5) else None
+        return RolloutAttempt(
+            task_id=tid, slot=slot, reward=float(solved), solved=solved, error=error
+        )
+
+    summary, executed = run_two_stage_calibration(
+        ["easy", "kept", "broken", "late"], rollout, promote_budget=2
+    )
+    records = {r.task_id: r for r in summary.records}
+
+    assert {tid: len(atts) for tid, atts in executed.items()} == {
+        "easy": 2,
+        "kept": 8,
+        "broken": 8,
+        "late": 2,
+    }
+    assert records["easy"].k2_drop_reason == "all_pass"
+    assert records["late"].k2_drop_reason == "promote_budget"
+    assert records["kept"].outcome == "mixed" and records["kept"].k2_drop_reason is None
+    assert records["broken"].outcome == "insufficient" and records["broken"].total_valid == 7
+    assert (summary.dropped_at_k2, summary.dropped_k2_all_pass, summary.dropped_over_budget) == (
+        2,
+        1,
+        1,
+    )
+    # Only the promoted task with a lost attempt is insufficient.
+    assert summary.insufficient_count == 1
+    assert (
+        summary.mixed_count
+        + summary.all_pass_count
+        + summary.all_fail_count
+        + summary.insufficient_count
+        + summary.dropped_at_k2
+    ) == summary.total_candidates
+
+
+def test_ranker_counts_each_cli_tool_and_each_assertion_once(tmp_path: Path) -> None:
+    script = (
+        "#!/bin/bash\n"
+        "g++ -O2 main.cpp -o main && /usr/bin/python3.12 run.py | ./sort.py\n"
+        "CC=gcc-13 make; out=$(jq -r .name meta.json)\n"
+        "tar -xzf data.tar.gz\n"
+    )
+    assert _cli_tools_in(script) == {"g++", "python3", "gcc", "make", "jq", "tar"}
+    # A file called sort.py is not the sort tool, and g++ alone is one tool.
+    assert _cli_tools_in("./sort.py input.diff") == set()
+    assert _cli_tools_in("g++ main.cpp") == {"g++"}
+
+    tests = (
+        "import numpy as np\n"
+        "import pytest\n"
+        "def test_values(case):\n"
+        "    assert case.total == pytest.approx(1.0)\n"
+        "    with pytest.raises(ValueError):\n"
+        "        case.load('bad')\n"
+        "    case.assertEqual(case.rows, 3)\n"
+        "    np.testing.assert_allclose(case.grid, 0.5)\n"
+    )
+    # One assert statement, one raises block and two assert helpers: `approx` adds nothing.
+    assert _count_pytest_assertions(tests) == 4
+
+    bundle = tmp_path / "bundle"
+    (bundle / "solution").mkdir(parents=True)
+    (bundle / "tests").mkdir()
+    (bundle / "environment").mkdir()
+    (bundle / "solution" / "solve.sh").write_text("g++ main.cpp\n", encoding="utf-8")
+    (bundle / "tests" / "test_outputs.py").write_text(tests, encoding="utf-8")
+    features = extract_structural_features(bundle)
+    assert (features.unique_cli_tools, features.verifier_assertions) == (1, 4)
 
 
 def test_behavioral_grades_and_solution_index_survive_capture_rejection(tmp_path: Path) -> None:

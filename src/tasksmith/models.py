@@ -38,6 +38,9 @@ ValidationOrigin = Literal["live_gate", "borrowed_receipt"]
 
 CanonicalRolloutOutcome = Literal["mixed", "all_pass", "all_fail", "insufficient"]
 
+# Why the K=2 screen did not promote a task to the full stage.
+K2DropReason = Literal["all_pass", "promote_budget"]
+
 QualificationBand = Literal["all_fail", "mixed", "all_pass"]
 
 QualificationTier = Literal[
@@ -516,6 +519,7 @@ class CalibrationTaskRecord(StrictModel):
     arm: str = ""
     operator: str = ""
     promoted_to_k8: bool = False
+    k2_drop_reason: K2DropReason | None = None
     k2_valid: int = 0
     k2_solved: int = 0
     k2_pass_rate: float | None = None
@@ -534,10 +538,21 @@ class CalibrationTaskRecord(StrictModel):
 
 
 class CalibrationSummary(StrictModel):
+    """Counts of one calibration run.
+
+    Every candidate lands in exactly one of five counts: `mixed_count`, `all_pass_count`,
+    `all_fail_count`, `insufficient_count` or `dropped_at_k2`. `insufficient_count` holds the
+    promoted tasks whose full stage lacks valid attempts. A task the screen chose not to
+    promote is in `dropped_at_k2`, split by reason into `dropped_k2_all_pass` and
+    `dropped_over_budget`.
+    """
+
     total_candidates: int
     screened_at_k2: int
     promoted_to_k8: int
     dropped_at_k2: int
+    dropped_k2_all_pass: int = 0
+    dropped_over_budget: int = 0
     rollouts_executed: int
     naive_k8_rollouts: int
     rollout_savings_fraction: float
