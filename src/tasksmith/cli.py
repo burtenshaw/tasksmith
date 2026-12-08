@@ -1,4 +1,4 @@
-"""Command-line interface for standalone `tasksmith` (`seed`, `evolve`, `generate`, `gate`, `rank`, `calibrate`)."""
+"""Command-line interface for standalone `tasksmith` (`seed`, `evolve`, `generate`, `gate`, `rank`, `calibrate`, `qualify`)."""
 
 from __future__ import annotations
 
@@ -539,7 +539,7 @@ def _cmd_qualify(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tasksmith",
-        description="Seed intake, two-track complexity evolution, cross-family parity gate, and K=2->K=8 RL calibration.",
+        description="Seed intake, two-track complexity evolution, cross-family parity gate, K=2->K=8 RL calibration, and model qualification.",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command")
